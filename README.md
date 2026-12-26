@@ -52,12 +52,24 @@ Complete device overlay, patches, manifests, build scripts, and `InkCenter v3.11
 
 ## Installing Release `1.0.0` Assets
 Release `1.0.0` contains:
-- `note3-a16-v1.0.0-allied.tar.gz` — latest `surfaceflinger`, `InkCenter v3.11`, remappers, scripts, `onyx-shims.rc`, `eink_waveform.wbf`, `EinkUiShade.apk`, `EinkUiAllowlist.apk`, `note3.prop`, `note3.mk`, and `SHA256SUMS.txt` (no GApps included)
-- `surfaceflinger-note3-a16-v1.0.0` — standalone `surfaceflinger` binary (`322e55870ad61ba7c7d563e1d70d7f05af2a16866ec90192a8edb2328f345ca2`)
-- `InkCenter-v3.11.apk` — standalone `InkCenter v3.11` APK (`7185301b6b236896f40f8ee97dcd01a811845fefbf69a5ea0072a76a4c01fbda`)
-- Base vanilla `system.img` (once compressed & uploaded — see release notes)
+- `lineage-23.2-note3-a16-v1.0.0-system.img.zst` (`1.09 GiB` → `2.5 GiB` raw ext4) — single all-in-one **vanilla** flashable `system` image with latest `surfaceflinger`, `SystemUI.apk`, `InkCenter v3.11`, `NotoSans-VF` fonts, remappers, scripts, `onyx-shims.rc`, `eink_waveform.wbf`, and clean `build.prop` (no GApps included; `ebc-bridge` removed; `surfaceflinger` properly labeled `surfaceflinger_exec`)
+- `vendor-patch-note3-v1.0.0.img.zst` (`172 MiB` → `800 MiB` raw ext4) — companion patched Note 3 `vendor` image
+- `note3-a16-v1.0.0-allied.tar.gz` (`4.7 MB`) — allied overlay bundle with `SHA256SUMS.txt`
+- `surfaceflinger-note3-a16-v1.0.0` (`9.4 MB`) — standalone `surfaceflinger` binary (`322e55870ad61ba7c7d563e1d70d7f05af2a16866ec90192a8edb2328f345ca2`)
+- `InkCenter-v3.11.apk` (`65 KB`) — standalone `InkCenter v3.11` APK (`7185301b6b236896f40f8ee97dcd01a811845fefbf69a5ea0072a76a4c01fbda`)
+- `SHA256SUMS.txt` — SHA-256 checksums for every release asset
 
-To apply the allied overlay onto an existing booted Note 3 GSI (via `su`):
+Verify checksums, decompress, and flash (after backing up your existing partitions):
+```bash
+sha256sum -c SHA256SUMS.txt
+zstd -d lineage-23.2-note3-a16-v1.0.0-system.img.zst
+zstd -d vendor-patch-note3-v1.0.0.img.zst
+# Flash system & vendor to Note 3 (fastboot/EDL depending on your setup)
+# Optional: if you later want extra space on / for GApps, grow the 2.5 GiB fs
+# to match Note 3's 3.0 GiB system partition (e2fsck -f + resize2fs).
+```
+
+Or hot-apply just the allied overlay onto an already-running Note 3 GSI (via `su`):
 ```bash
 ./scripts/install-note3-overlay.sh note3-a16-v1.0.0-allied.tar.gz <ADB_SERIAL>
 ```
