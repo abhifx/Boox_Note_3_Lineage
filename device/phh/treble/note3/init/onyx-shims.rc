@@ -1,0 +1,83 @@
+# Onyx Note 3 (4.4 kernel) Android 16 TD GSI userspace shims.
+
+on init
+    # HiBreak S SurfaceFlinger throughput tuning (read before SF starts)
+    setprop debug.sf.latch_unsignaled true
+    setprop debug.sf.auto_latch_unsignaled false
+    setprop debug.sf.enable_gl_backpressure 0
+    setprop debug.sf.predict_hwc_composition_strategy 0
+    # In-tree E Ink sink using the composed client target (no second GPU
+    # captureDisplay pass: 3-4x faster capture, ~14-15 fps large / 18-20 small).
+    setprop debug.sf.eink_sink 1
+    setprop debug.sf.eink_sink.self_capture false
+    setprop debug.sf.eink_sink.large_gap_ms 0
+    setprop debug.sf.eink_sink.min_gap_ms 12
+    setprop debug.sf.eink_sink.large_max_depth 4
+    setprop debug.sf.eink_sink.cleanup_regional false
+    setprop debug.sf.eink_sink.ebc_dither 0
+    setprop debug.sf.eink_sink.ebc_quant_bit 0
+    setprop debug.sf.eink_sink.motion_settle_ms 0
+    setprop debug.sf.eink_sink.motion_settle_min_area 32768
+    # Dedicated low-latency pen path, independent of the app speed mode:
+    # raw overlay + pen-exit resync use SCRIBBLE scheme (3) + DU wave (1) +
+    # handwrite flags at 16 ms (~60 Hz) pacing. Respects InkCenter's per-app
+    # fast-ink toggle (0 = off, 1 = on) in /data/misc/note3-eink/pen. Holds
+    # scheme=3 with DU wave (hold_wave=1) for scheme_hold_ms after pen-up so
+    # delayed app frames do not stall the kernel for 300-800 ms between strokes.
+    setprop debug.sf.eink_pen.scheme 3
+    setprop debug.sf.eink_pen.wave 1
+    setprop debug.sf.eink_pen.resync_wave 1
+    setprop debug.sf.eink_pen.scheme_hold_ms 1500
+    setprop debug.sf.eink_pen.hold_wave 1
+    setprop debug.sf.eink_pen.min_interval_ms 16
+    setprop debug.sf.eink_pen.resume_ms 200
+    setprop debug.sf.eink_pen.partial_resync true
+    setprop debug.sf.eink_pen.wait_app_frame false
+    # Let SF's E-ink sink open /dev/ebc before bootanimation starts. Without
+    # this the node is root-only until sys.boot_completed, so bootanim frames
+    # never reach the panel.
+    chmod 0666 /dev/ebc
+
+on property:sys.usb.config=mtp && property:sys.usb.configfs=1
+    write /config/usb_gadget/g1/UDC "none"
+    rm /config/usb_gadget/g1/configs/b.1/f1
+    rm /config/usb_gadget/g1/configs/b.1/f2
+    setprop sys.usb.config mtp,adb
+
+on property:sys.boot_completed=1
+    chmod 0666 /dev/ebc
+    chmod 0666 /dev/input/event2
+    chmod 0666 /dev/input/event4
+    chmod 0666 /dev/input/event6
+    chmod 0666 /dev/input/event9
+    chmod 0666 /dev/input/event10
+    exec_background - root root -- /system/bin/note3-input-chmod.sh # pen-input-retry
+    exec_background - root root -- /system/bin/note3-enable-einkcenter.sh
+    exec_background - root root -- /system/bin/note3-frontlight-restore.sh
+    exec_background - root root -- /system/bin/cmd webviewupdate set-webview-implementation com.android.webview
+    exec_background - root root -- /system/bin/note3-webview-flags.sh
+    start onyx-touch-remap
+    start onyx-wacom-remap
+    start onyx-power-remap
+    stop cnss_diag
+
+service onyx-power-remap /system/bin/logwrapper /system/bin/power-remap
+    class late_start
+    user root
+    group root input
+    seclabel u:r:phhsu_daemon:s0
+    disabled
+
+service onyx-touch-remap /system/bin/logwrapper /system/bin/touch-remap
+    class late_start
+    user root
+    group root input
+    seclabel u:r:phhsu_daemon:s0
+    disabled
+
+service onyx-wacom-remap /system/bin/logwrapper /system/bin/wacom-remap
+    class late_start
+    user root
+    group root input
+    seclabel u:r:phhsu_daemon:s0
+    disabled

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <remove-project path="vendor/gapps" />
+  <remove-project path="treble_app" />
+  <project path="treble_app" name="TrebleDroid/treble_app" remote="git-hub" revision="main" />
+</manifest>

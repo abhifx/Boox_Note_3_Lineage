@@ -1,0 +1,259 @@
+diff --git a/packages/SystemUI/src/com/android/systemui/brightness/ui/compose/BrightnessSlider.kt b/packages/SystemUI/src/com/android/systemui/brightness/ui/compose/BrightnessSlider.kt
+index 99ef675fc..8ccb10c28 100644
+--- a/packages/SystemUI/src/com/android/systemui/brightness/ui/compose/BrightnessSlider.kt
++++ b/packages/SystemUI/src/com/android/systemui/brightness/ui/compose/BrightnessSlider.kt
+@@ -16,10 +16,17 @@
+ 
+ package com.android.systemui.brightness.ui.compose
+ 
++import android.content.BroadcastReceiver
+ import android.content.ContentResolver
+ import android.content.Context
++import android.content.Intent
++import android.content.IntentFilter
+ import android.database.ContentObserver
++import android.media.AudioManager
++import android.os.Handler
++import android.os.Looper
+ import android.os.UserHandle
++import android.provider.Settings
+ import android.view.HapticFeedbackConstants
+ import android.view.MotionEvent
+ import androidx.annotation.VisibleForTesting
+@@ -90,6 +97,7 @@ import androidx.compose.ui.res.colorResource
+ import androidx.compose.ui.res.dimensionResource
+ import androidx.compose.ui.res.painterResource
+ import androidx.compose.ui.res.stringResource
++import androidx.compose.ui.semantics.contentDescription
+ import androidx.compose.ui.semantics.semantics
+ import androidx.compose.ui.semantics.text
+ import androidx.compose.ui.text.AnnotatedString
+@@ -98,6 +106,7 @@ import androidx.compose.ui.unit.DpSize
+ import androidx.compose.ui.unit.LayoutDirection
+ import androidx.compose.ui.unit.dp
+ import androidx.lifecycle.compose.collectAsStateWithLifecycle
++import kotlin.math.roundToInt
+ import com.android.app.tracing.coroutines.launchTraced as launch
+ import com.android.compose.modifiers.padding
+ import com.android.compose.modifiers.sliderPercentage
+@@ -648,3 +657,188 @@ private fun colors(): SliderColors {
+             inactiveTickColor = MaterialTheme.colorScheme.onSurface,
+         )
+ }
++
++private const val NOTE3_WARM_KEY = "note3_frontlight_warm"
++private const val NOTE3_WARM_MAX = 24
++
++/** Note 3: a real Compose slider styled like the stock brightness slider. */
++@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
++@Composable
++fun Note3SettingSlider(
++    value: Int,
++    max: Int,
++    iconRes: Int,
++    description: String,
++    onValueChange: (Int) -> Unit,
++    onValueChangeFinished: () -> Unit,
++) {
++    val iconPainter = painterResource(iconRes)
++    val ink = Color.Black
++    val paper = Color.White
++    val sliderColors =
++        SliderDefaults.colors(
++            thumbColor = ink,
++            activeTrackColor = ink,
++            inactiveTrackColor = paper,
++            activeTickColor = Color.Transparent,
++            inactiveTickColor = Color.Transparent,
++        )
++    val interactionSource = remember { MutableInteractionSource() }
++    val thumbSize = DpSize(ThumbWidth, ThumbHeight)
++    Slider(
++        value = value.toFloat(),
++        valueRange = 0f..max.toFloat(),
++        onValueChange = { onValueChange(it.roundToInt().coerceIn(0, max)) },
++        onValueChangeFinished = onValueChangeFinished,
++        colors = sliderColors,
++        interactionSource = interactionSource,
++        modifier =
++            Modifier.fillMaxWidth()
++                .padding(vertical = { SliderBackgroundFrameSize.height.roundToPx() })
++                .semantics { contentDescription = description },
++        thumb = {
++            SliderDefaults.Thumb(
++                interactionSource = interactionSource,
++                thumbSize = thumbSize,
++                colors = sliderColors,
++            )
++        },
++        track = { sliderState ->
++            SliderDefaults.Track(
++                sliderState = sliderState,
++                modifier =
++                    Modifier.height(TrackHeight).drawWithContent {
++                        drawContent()
++                        if (EINK_SLIDER_OUTLINE) {
++                            val stroke = EinkSliderOutlineWidth.toPx()
++                            drawRoundRect(
++                                color = ink,
++                                topLeft = Offset(stroke / 2, stroke / 2),
++                                size = Size(size.width - stroke, size.height - stroke),
++                                cornerRadius = CornerRadius(SliderTrackRoundedCorner.toPx()),
++                                style = Stroke(stroke),
++                            )
++                        }
++                        val iconSize = IconSize.toSize()
++                        val x = size.width - iconSize.width - IconPadding.toPx()
++                        val y = (size.height - iconSize.height) / 2
++                        val activeEnd = size.width * sliderState.coercedValueAsFraction
++                        val iconOnActive = activeEnd > x + iconSize.width / 2
++                        translate(left = x, top = y) {
++                            with(iconPainter) {
++                                draw(
++                                    size = iconSize,
++                                    colorFilter =
++                                        ColorFilter.tint(if (iconOnActive) paper else ink),
++                                )
++                            }
++                        }
++                    },
++                trackCornerSize = SliderTrackRoundedCorner,
++                trackInsideCornerSize = 2.dp,
++                drawStopIndicator = null,
++                thumbTrackGapSize = ThumbTrackGapSize,
++                colors = sliderColors,
++            )
++        },
++    )
++}
++
++@Composable
++fun Note3WarmSlider() {
++    val context = LocalContext.current
++    val cr = context.contentResolver
++    var value by remember { mutableIntStateOf(readNote3Warm(cr)) }
++    DisposableEffect(cr) {
++        val observer =
++            object : ContentObserver(Handler(Looper.getMainLooper())) {
++                override fun onChange(selfChange: Boolean) {
++                    value = readNote3Warm(cr)
++                }
++            }
++        cr.registerContentObserver(
++            Settings.System.getUriFor(NOTE3_WARM_KEY),
++            false,
++            observer,
++        )
++        value = readNote3Warm(cr)
++        onDispose { cr.unregisterContentObserver(observer) }
++    }
++    Note3SettingSlider(
++        value = value,
++        max = NOTE3_WARM_MAX,
++        iconRes = R.drawable.ic_brightness_medium,
++        description = "Warm front light",
++        onValueChange = { v ->
++            if (v != value) {
++                value = v
++                try {
++                    Settings.System.putInt(cr, NOTE3_WARM_KEY, v)
++                } catch (_: Throwable) {}
++            }
++        },
++        onValueChangeFinished = {
++            try {
++                Settings.System.putInt(cr, NOTE3_WARM_KEY, value)
++            } catch (_: Throwable) {}
++        },
++    )
++}
++
++private fun readNote3Warm(cr: ContentResolver): Int =
++    try {
++        Settings.System.getInt(cr, NOTE3_WARM_KEY, 2).coerceIn(0, NOTE3_WARM_MAX)
++    } catch (_: Throwable) {
++        2
++    }
++
++@Composable
++fun Note3VolumeSlider() {
++    val context = LocalContext.current
++    val audio = remember { context.getSystemService(AudioManager::class.java) }
++    var max by remember {
++        mutableIntStateOf(audio?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15)
++    }
++    var value by remember {
++        mutableIntStateOf(audio?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0)
++    }
++    DisposableEffect(context) {
++        val receiver =
++            object : BroadcastReceiver() {
++                override fun onReceive(c: Context?, intent: Intent?) {
++                    if (intent?.action == AudioManager.VOLUME_CHANGED_ACTION) {
++                        val stream =
++                            intent.getIntExtra(AudioManager.EXTRA_VOLUME_STREAM_TYPE, -1)
++                        val v =
++                            intent.getIntExtra(AudioManager.EXTRA_VOLUME_STREAM_VALUE, -1)
++                        if (stream == AudioManager.STREAM_MUSIC && v >= 0) {
++                            val m = audio?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: max
++                            max = m
++                            value = v.coerceIn(0, m)
++                        }
++                    }
++                }
++            }
++        context.registerReceiver(
++            receiver,
++            IntentFilter(AudioManager.VOLUME_CHANGED_ACTION),
++            Context.RECEIVER_NOT_EXPORTED,
++        )
++        onDispose { context.unregisterReceiver(receiver) }
++    }
++    Note3SettingSlider(
++        value = value,
++        max = max,
++        iconRes = R.drawable.ic_volume_media,
++        description = "Media volume",
++        onValueChange = { v ->
++            if (v != value) {
++                value = v
++                audio?.setStreamVolume(AudioManager.STREAM_MUSIC, v, 0)
++            }
++        },
++        onValueChangeFinished = {
++            audio?.setStreamVolume(AudioManager.STREAM_MUSIC, value, 0)
++        },
++    )
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/qs/composefragment/QSFragmentCompose.kt b/packages/SystemUI/src/com/android/systemui/qs/composefragment/QSFragmentCompose.kt
+index 84ee87b42..8e69598e1 100644
+--- a/packages/SystemUI/src/com/android/systemui/qs/composefragment/QSFragmentCompose.kt
++++ b/packages/SystemUI/src/com/android/systemui/qs/composefragment/QSFragmentCompose.kt
+@@ -116,6 +116,8 @@ import com.android.systemui.Dumpable
+ import com.android.systemui.Flags
+ import com.android.systemui.Flags.notificationShadeBlur
+ import com.android.systemui.brightness.ui.compose.BrightnessSliderContainer
++import com.android.systemui.brightness.ui.compose.Note3VolumeSlider
++import com.android.systemui.brightness.ui.compose.Note3WarmSlider
+ import com.android.systemui.brightness.ui.compose.ContainerColors
+ import com.android.systemui.compose.modifiers.sysUiResTagContainer
+ import com.android.systemui.compose.modifiers.sysuiResTag
+@@ -929,12 +931,13 @@ constructor(
+                                     )
+                         ) {
+                             QuickSettingsLayout(
+-                                brightness =
++                                brightness = {
+                                     if (viewModel.isBrightnessSliderVisible) {
+-                                        { BrightnessSlider() }
+-                                    } else {
+-                                        {}
+-                                    },
++                                        BrightnessSlider()
++                                    }
++                                    Note3WarmSlider()
++                                    Note3VolumeSlider()
++                                },
+                                 tiles = TileGrid,
+                                 media = Media,
+                                 mediaInRow = viewModel.qsMediaInRow,

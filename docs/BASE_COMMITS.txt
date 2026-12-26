@@ -1,0 +1,13 @@
+Generated: 2026-12-26T19:15:41+05:30
+LineageOS BUILD_ID: BP4A.251205.006 (LineageOS 23.2 / Android 16 SDK 36)
+Target: lineage_arm64_bvN4-bp4a-userdebug
+
+Base commits before Note 3 patches:
+  frameworks/native:  14f5c24b54d20ef672779d40397f6dfbfd8374a4
+  frameworks/base:    2f1c30173b9a08f1645729e2e73187cbe208c75a
+  device/phh/treble:  fa79cb757232bdc4eba3179973382adb29f81093
+
+Committed Note 3 HEADs:
+fd05855 sf: retry /dev/ebc open at boot
+ad4d5c9 sf: add EPD sink driving /dev/ebc from the client target
+bb4a4cb 0001-sf-cached-client-target-for-vendor-cpu-read

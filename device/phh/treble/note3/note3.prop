@@ -1,0 +1,58 @@
+# Onyx Boox Note 3 — Android 16 E-Ink & SF defaults (from Hibreak S BW + live testing)
+ro.sf.blurs_are_expensive=1
+ro.surface_flinger.supports_background_blur=0
+ro.surface_flinger.has_wide_color_display=false
+ro.surface_flinger.has_HDR_display=false
+
+# SurfaceFlinger throughput (measured on HiBreak S: 15.2 -> 11.4 ms)
+debug.sf.latch_unsignaled=true
+debug.sf.auto_latch_unsignaled=false
+debug.sf.enable_gl_backpressure=0
+debug.sf.predict_hwc_composition_strategy=0
+
+# E-Ink UI & HWUI polish (Hibreak_S_BW_LineageOS patches/hbp/base)
+debug.hwui.eink_text=1
+debug.hwui.eink_glyphs=2
+debug.hwui.eink_text_faded_alpha=70
+debug.hwui.eink_no_shadow=1
+debug.eink.windows=1
+debug.eink.no_ripple=1
+debug.eink.touch_boost_ms=250
+debug.sysui.keyguard_scrim_alpha=0
+debug.sysui.notification_outline_dp=2
+debug.sysui.eink_palette=1
+
+# Single-stage E-Ink enhancement in EinkEpdSink.
+# eink_render=2 (< 3) intentionally disables HiBreak's Output.cpp shader pass
+# so frames are only quantized once inside EinkEpdSink.
+debug.sf.eink_render=2
+debug.sf.eink_motion=1
+debug.sf.eink_motion.end_ms=300
+
+# Render all layers on the GPU into the client target. The vendor SDM rotator used
+# for HWC device composition of rotated layers (e.g. the wallpaper in landscape)
+# never completes its fences (SyncWait Timer expired every frame -> ~2 s/frame).
+debug.sf.force_client_composition=1
+
+# Verified EinkEpdSink fast-capture & stock-latency pen defaults (2026-12-25)
+debug.sf.eink_sink=1
+debug.sf.eink_sink.self_capture=false
+debug.sf.eink_sink.large_gap_ms=0
+debug.sf.eink_sink.min_gap_ms=12
+debug.sf.eink_sink.large_max_depth=4
+debug.sf.eink_sink.cleanup_regional=false
+debug.sf.eink_sink.ebc_dither=0
+debug.sf.eink_sink.ebc_quant_bit=0
+debug.sf.eink_sink.motion_settle_ms=0
+debug.sf.eink_sink.motion_settle_min_area=32768
+debug.sf.eink_pen.scheme=3
+debug.sf.eink_pen.wave=1
+debug.sf.eink_pen.resync_wave=1
+debug.sf.eink_pen.min_interval_ms=16
+debug.sf.eink_pen.resume_ms=200
+debug.sf.eink_pen.scheme_hold_ms=1500
+debug.sf.eink_pen.hold_wave=1
+debug.sf.eink_pen.partial_resync=true
+debug.sf.eink_pen.wait_app_frame=false
+ro.radio.noril=yes
+persist.traced.enable=0

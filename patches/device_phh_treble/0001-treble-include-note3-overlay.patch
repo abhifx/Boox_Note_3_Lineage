@@ -1,0 +1,24 @@
+diff --git a/board-base.mk b/board-base.mk
+index 2cb5dbc..300104d 100644
+--- a/board-base.mk
++++ b/board-base.mk
+@@ -6,7 +6,7 @@ BOARD_BLUETOOTH_BDROID_BUILDCFG_INCLUDE_DIR := device/phh/treble/bluetooth/inclu
+ TARGET_EXFAT_DRIVER := exfat
+ DEVICE_FRAMEWORK_MANIFEST_FILE := device/phh/treble/framework_manifest.xml
+ 
+-BOARD_ROOT_EXTRA_FOLDERS += bt_firmware sec_storage efs persist
++BOARD_ROOT_EXTRA_FOLDERS += bt_firmware sec_storage efs persist onyxconfig
+ BUILD_BROKEN_ELF_PREBUILT_PRODUCT_COPY_FILES := true
+ 
+ BOARD_ROOT_EXTRA_SYMLINKS := $(filter-out $(BOARD_ROOT_EXTRA_SYMLINKS),/mnt/vendor/persist:/persist)
+diff --git a/lineage_arm64_bvN4.mk b/lineage_arm64_bvN4.mk
+index 1990ecb..a6318f5 100644
+--- a/lineage_arm64_bvN4.mk
++++ b/lineage_arm64_bvN4.mk
+@@ -18,3 +18,6 @@ LINEAGE_BUILD := GSI
+ #EXT4
+ LINEAGE_EXTRAVERSION := -EXT4
+ PRODUCT_EXTRA_VNDK_VERSIONS += 28 29
++
++# Onyx Boox Note 3 overlay
++$(call inherit-product, device/phh/treble/note3/note3.mk)

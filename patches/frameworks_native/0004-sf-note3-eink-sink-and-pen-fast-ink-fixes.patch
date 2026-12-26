@@ -1,0 +1,3867 @@
+diff --git a/services/surfaceflinger/CompositionEngine/include/compositionengine/EinkEpdSink.h b/services/surfaceflinger/CompositionEngine/include/compositionengine/EinkEpdSink.h
+index 980dafc..028ad2b 100644
+--- a/services/surfaceflinger/CompositionEngine/include/compositionengine/EinkEpdSink.h
++++ b/services/surfaceflinger/CompositionEngine/include/compositionengine/EinkEpdSink.h
+@@ -17,6 +17,7 @@
+ #pragma once
+ 
+ #include <android-base/unique_fd.h>
++#include <ui/Rect.h>
+ #include <utils/StrongPointer.h>
+ 
+ namespace android {
+@@ -35,10 +36,39 @@ public:
+     // debug.sf.eink_sink
+     bool isEnabled() const;
+ 
++    // True when the sink captures the composed display itself through
++    // SurfaceFlinger's screenshot path (the fast default), instead of asking
++    // Output to force a GPU client-target composition every capture.
++    bool selfCapture() const;
++
++    // Idempotent worker-thread start for self-capture mode (Output calls this
++    // when the sink is enabled; submitFrame() also calls it for the old path).
++    void start();
++
++    // True when the sink wants a new composed frame (the EPD drains at a few
++    // updates per second, so forcing client composition on every frame only
++    // wastes GPU time). `damage` is the pending damage bounding box; large
++    // (video-like) updates are paced harder so small UI updates stay
++    // responsive. Called from Output::updateCompositionState().
++    bool wantsCapture(const Rect& damage) const;
++
+     // Called on the SurfaceFlinger main thread from Output::finishFrame()
+     // before the client target buffer is queued. `fence` is the GPU render
+     // completion fence (may be invalid when there is nothing to wait for).
+-    void submitFrame(const sp<GraphicBuffer>& buffer, base::unique_fd fence);
++    // `damage` is the bounding box of everything that changed since the last
++    // submitted frame, in framebuffer pixels (landscape 1872x1404).
++    void submitFrame(const sp<GraphicBuffer>& buffer, base::unique_fd fence, const Rect& damage);
++
++    // Self-capture mode: hint from SurfaceFlinger's compositor dirty region
++    // (framebuffer pixels) so capture/luma conversion can be limited to the
++    // damaged area. Merged until the next capture snapshot.
++    void noteDamage(const Rect& damage);
++
++    // Track physical display power so frames captured during screen-off/doze
++    // (which would overwrite a sleep-screen image) are dropped. `rotation` is
++    // ui::Rotation (0=portrait, 1=landscape, 2=rev-portrait, 3=rev-landscape)
++    // used to orient the native timeout sleep screen and info bar.
++    void setDisplayOn(bool on, int rotation = 0);
+ 
+ private:
+     struct Impl;
+diff --git a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h
+index 3c67ee9..803d9e8 100644
+--- a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h
++++ b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/Output.h
+@@ -211,6 +211,13 @@ private:
+ 
+     ReleasedLayers mReleasedLayers;
+     OutputLayer* mLayerRequestingBackgroundBlur = nullptr;
++    // Set in updateCompositionState() when the EPD sink wants this frame;
++    // read in finishFrame() so the decision stays consistent within a frame.
++    bool mSinkCaptureThisFrame = false;
++    // Damage accumulated (framebuffer space) while captures were throttled,
++    // and the damage handed to the sink for the frame being finished.
++    Region mSinkPendingDamage;
++    Region mSinkDamageThisFrame;
+     std::unique_ptr<ClientCompositionRequestCache> mClientCompositionRequestCache;
+     std::unique_ptr<planner::Planner> mPlanner;
+     std::unique_ptr<HwcAsyncWorker> mHwComposerAsyncWorker;
+diff --git a/services/surfaceflinger/CompositionEngine/src/EinkEpdSink.cpp b/services/surfaceflinger/CompositionEngine/src/EinkEpdSink.cpp
+index 3bbb322..5a2bf81 100644
+--- a/services/surfaceflinger/CompositionEngine/src/EinkEpdSink.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/EinkEpdSink.cpp
+@@ -20,8 +20,15 @@
+ #include <compositionengine/EinkEpdSink.h>
+ 
+ #include <android-base/properties.h>
++#include <android/gui/BnScreenCaptureListener.h>
++#include <android/gui/CaptureArgs.h>
++#include <android/gui/DisplayCaptureArgs.h>
++#include <gui/ScreenCaptureResults.h>
++#include <gui/SurfaceComposerClient.h>
+ #include <hardware/gralloc.h>
+ #include <log/log.h>
++#include <poll.h>
++#include <ui/DisplayId.h>
+ #include <ui/Fence.h>
+ #include <ui/GraphicBuffer.h>
+ 
+@@ -35,17 +42,26 @@
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
++#include <dirent.h>
+ #include <fcntl.h>
++#include <linux/input.h>
+ #include <memory>
+ #include <mutex>
++#include <pthread.h>
++#include <sched.h>
+ #include <string>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
++#include <sys/resource.h>
+ #include <sys/stat.h>
+ #include <thread>
+ #include <unistd.h>
+ #include <vector>
+ 
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
++
+ // TODO(b/129481165): remove the #pragma below and fix conversion issues
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wconversion"
+@@ -55,6 +71,7 @@ namespace android::compositionengine {
+ namespace {
+ 
+ using u8 = uint8_t;
++using u16 = uint16_t;
+ using u32 = uint32_t;
+ using u64 = uint64_t;
+ 
+@@ -66,6 +83,9 @@ constexpr size_t kLumaBytes = static_cast<size_t>(kWidth) * kHeight;
+ constexpr size_t kEbcBytes = kLumaBytes * kPixelBytes;
+ 
+ // /dev/ebc protocol (stock Note 3 onyx_epdc_fb, see docs/epd-abi.md).
++// Full 72-byte Freescale/NXP mxcfb_update_data layout (Onyx reuses it
++// verbatim). The old 36-byte form left dither/quant_bit/alt_buffer_data to
++// be read from whatever followed the struct on the stack.
+ struct EbcUpdate {
+     u32 top;
+     u32 left;
+@@ -74,10 +94,21 @@ struct EbcUpdate {
+     u32 waveform_mode;
+     u32 update_mode;
+     u32 update_marker;
+-    u32 temperature;
++    int32_t temperature;
+     u32 flags;
++    int32_t dither;   // mxcfb_dithering_mode
++    int32_t quant_bit; // bits kept when dithering (7 for 1-bit)
++    struct {
++        u32 phys_addr;
++        u32 width;
++        u32 height;
++        u32 alt_top;
++        u32 alt_left;
++        u32 alt_width;
++        u32 alt_height;
++    } alt_buffer_data;
+ };
+-static_assert(sizeof(EbcUpdate) == 36, "ebc_update ABI");
++static_assert(sizeof(EbcUpdate) == 72, "ebc_update ABI");
+ 
+ constexpr u32 kWaveDu = 1u;
+ constexpr u32 kWaveGc16 = 2u;
+@@ -89,14 +120,35 @@ constexpr u32 kWaveAuto = 255u;
+ constexpr u32 kUpdatePartial = 0u;
+ constexpr u32 kUpdateFull = 1u;
+ constexpr u32 kFlagDither = 0x20000u; // selects virt_buf_handwrite mmap source
++constexpr u32 kFlagHandwrite = 0x40000u; // required under scheme 3 (stock pen)
+ 
+ constexpr u32 kTempDefault = 40u;
+ constexpr u32 kSchemeNormal = 1u;
+-constexpr u32 kSchemeScribble = 3u; // async 0x700c submit, stock pen scheme
+-// DU panel time measured ~54 ms; stay above it so the shared mmap is never
+-// overwritten while the previous update is still being scanned out.
+-constexpr long kA2MinIntervalMs = 70;
++// Match ebc-bridge-fast's a2 path: no fixed interval between submissions.
++// With flags 0x20000 (no handwrite bit) the kernel accepts wave-4 updates
++// asynchronously and returns in ~46-51 ms for a full-screen rect.
++constexpr long kA2MinIntervalMs = 0;
+ constexpr long kControlMinIntervalMs = 300;
++constexpr long kPenResumeDelayMs = 200;
++// After a pen-up, wait up to this long for the foreground app to present a
++// fresh frame (e.g. Saber's finished stroke) before doing the resync.
++// Falls back to resync when the timeout expires or no app frame arrives.
++constexpr long kPenAppFrameMaxMs = 200;
++constexpr long kCleanupPenQuietMs = 5000;
++// Idle cleanups are deferred while input is recent so a GC16 waveform
++// (~0.5 s) cannot stall the update that follows a touch/pen event.
++constexpr long kCleanupInputQuietMs = 350;
++// Sparse periodic UI updates (e.g. a launcher clock ticking every second)
++// never leave a long enough quiet gap for the normal idle cleanup, so A2
++// ghosting would accumulate forever. When update rate is low and this long
++// has passed since the last cleanup, run one right after a tick.
++constexpr long kCleanupSparseMaxMs = 60000;
++constexpr long kCleanupSparseWindowMs = 2000;
++constexpr int kCleanupSparseMaxUpdates = 4;
++// Under stock SCRIBBLE scheme (3) + flags 0x60000 + DU (wave 1), the kernel
++// accepts updates immediately (~0-3 ms). 16 ms paces live raw strokes to
++// ~60 Hz without starving the app or flooding the EPDC queue.
++constexpr long kPenMinIntervalMs = 16;
+ 
+ constexpr int kModeQuality = 0;
+ constexpr int kModeBalanced = 1;
+@@ -109,14 +161,25 @@ constexpr int kModeXmode = 6;
+ constexpr u32 kTile = 64u;
+ constexpr u32 kGridX = (kWidth + kTile - 1u) / kTile;
+ constexpr u32 kGridY = (kHeight + kTile - 1u) / kTile;
+-constexpr int kMaxRects = 6;
++constexpr int kMaxRects = 32;
+ 
+ constexpr long kCleanupBalancedQuietMs = 3500;
+ constexpr long kCleanupFastQuietMs = 4000;
+-constexpr long kCleanupA2QuietMs = 4000;
+-constexpr u64 kCleanupForceBalanced = 60;
+-constexpr u64 kCleanupForceFast = 80;
++constexpr long kCleanupA2QuietMs = 10000;
++// Forced cleanups block the ioctl thread for 200-400 ms; keep them rare and
++// only when motion has paused so video/scrolling is not stalled.
++constexpr u64 kCleanupForceBalanced = 120;
++constexpr u64 kCleanupForceFast = 160;
++constexpr u64 kCleanupForceA2 = UINT32_MAX; // ebc-bridge does no mid-motion A2 cleanup
+ constexpr long kCleanupMinIntervalMs = 1500;
++// Page-turn full refresh: a large static content change (a page turn) is
++// counted once its burst settles. Page-turn updates are removed from the
++// generic ghost accounting, and a full GC16 cleanup runs when the configured
++// page interval (page_refresh) is reached.
++constexpr long kPageSettleMs = 180;
++constexpr u64 kPageMinArea = (static_cast<u64>(kWidth) * kHeight) / 3u;
++constexpr int kPageMaxBurstFrames = 20;
++constexpr long kPageMaxBurstMs = 2500;
+ 
+ constexpr const char* kAndroidConfigDir =
+         "/data/media/0/Android/data/org.onyx.einkcenter/files";
+@@ -143,8 +206,47 @@ constexpr u8 kStockDither14[14][14] = {
+ 
+ u8 sDither1White[196][256];
+ u8 sDither16Gray[196][256];
++// Per-(row phase, block phase) threshold vectors for the NEON dither pass.
++// sDither1Lo/Hi replace the sDither1White table lookup for 16-pixel blocks:
++// for lum >= 128 white iff lum >= 255 - thr1, else white iff lum >= thr1 + 1.
++u8 sDither1Lo[14][14][16];
++u8 sDither1Hi[14][14][16];
++u8 sDither16Thr[14][14][16];
+ std::once_flag sTableOnce;
+ 
++// Note 3 (SDM636) is a 4+4 big.LITTLE part. The kernel EPDC RGB->4bpp
++// conversion and the luma/dither passes are memory/NEON bound and run ~4x
++// slower on the Cortex-A53 little cluster (CPUs 0-3) than on the Kryo 260
++// Gold big cluster (CPUs 4-7). The old out-of-tree ebc-bridge worker usually
++// landed on a big core by luck; SurfaceFlinger's async sink workers were
++// scheduled on little cores (190-220 ms vs 43-53 ms per full update). Pin the
++// latency-critical E Ink workers to the big cluster so placement is stable.
++// core_ctl only isolates idle big CPUs from load balancing; an explicit
++// affinity mask still runs on them and they are online on this platform.
++void pinToBigCluster(const char* name, int niceValue) {
++    pthread_setname_np(pthread_self(), name);
++    cpu_set_t set;
++    CPU_ZERO(&set);
++    for (int cpu = 4; cpu <= 7; cpu++) CPU_SET(cpu, &set);
++    if (sched_setaffinity(0, sizeof(set), &set) != 0) {
++        ALOGW("sched_setaffinity(big cluster) failed: %s", strerror(errno));
++    }
++    // SurfaceFlinger's main thread runs with a real-time scheduling policy;
++    // std::thread inherits it. Conversion/capture workers must NOT be RT: on
++    // busy video/scrolling workloads they otherwise starve WebView, the app
++    // RenderThread and the compositor on the big cores. Run as SCHED_OTHER
++    // with an explicit nice value so the UI stays responsive while the E Ink
++    // workers still get priority over ordinary background work.
++    struct sched_param param{};
++    param.sched_priority = 0;
++    if (sched_setscheduler(0, SCHED_OTHER, &param) != 0) {
++        ALOGW("%s: sched_setscheduler(OTHER) failed: %s", name, strerror(errno));
++    }
++    if (setpriority(PRIO_PROCESS, 0, niceValue) != 0) {
++        ALOGW("%s: setpriority(%d) failed: %s", name, niceValue, strerror(errno));
++    }
++}
++
+ void initTables() {
+     std::call_once(sTableOnce, [] {
+         for (int d = 0; d < 196; d++) {
+@@ -162,6 +264,17 @@ void initTables() {
+                 sDither16Gray[d][lum] = static_cast<u8>(q * 17u);
+             }
+         }
++        for (int dy = 0; dy < 14; dy++) {
++            for (int p = 0; p < 14; p++) {
++                for (int i = 0; i < 16; i++) {
++                    const u32 d = kStockDither14[dy][(p + i) % 14];
++                    const u32 thr1 = (d * 255u) / 196u;
++                    sDither1Lo[dy][p][i] = static_cast<u8>(thr1 + 1u);
++                    sDither1Hi[dy][p][i] = static_cast<u8>(255u - thr1);
++                    sDither16Thr[dy][p][i] = static_cast<u8>((d * 17u) / 196u);
++                }
++            }
++        }
+     });
+ }
+ 
+@@ -255,6 +368,26 @@ u32 parseNum(const char* s, u32 fallback) {
+     return parseDec(s, fallback);
+ }
+ 
++// Find an input event node by its evdev device name. The uinput devices
++// created by touch-remap/wacom-remap can be assigned different event numbers
++// between boots (e.g. event9/event10 swap), so never hardcode their numbers.
++bool findInputEventByName(const char* wanted, char* path, size_t pathCap) {
++    for (int i = 0; i < 32; i++) {
++        char namePath[128];
++        char name[64];
++        snprintf(namePath, sizeof(namePath), "/sys/class/input/event%d/device/name", i);
++        const long n = readFile(namePath, name, sizeof(name));
++        if (n <= 0) continue;
++        long len = n;
++        while (len > 0 && (name[len - 1] == '\n' || name[len - 1] == '\r')) name[--len] = 0;
++        if (strcmp(name, wanted) == 0) {
++            snprintf(path, pathCap, "/dev/input/event%d", i);
++            return true;
++        }
++    }
++    return false;
++}
++
+ const char* modeName(int mode) {
+     switch (mode) {
+         case kModeQuality: return "quality";
+@@ -273,13 +406,13 @@ struct Rect {
+ };
+ 
+ struct ModeCfg {
+-    u32 flagsOverride = 0;
++    u32 flagsOverride = kFlagDither;
+     u32 tempOverride = kTempDefault;
+     int waveOverride = -1;
+     u32 scheme = kSchemeNormal;
+     int ditherOverride = -1;
+-    int gamma = 100;
+-    int contrast = 100;
++    int gamma = -1;
++    int contrast = -1;
+ };
+ 
+ int loadMode(int current, ModeCfg* cfg, std::string* usedPath) {
+@@ -320,6 +453,7 @@ int loadMode(int current, ModeCfg* cfg, std::string* usedPath) {
+         }
+         *p = saved;
+     }
++    if (cfg->scheme == 0) cfg->scheme = kSchemeNormal;
+     return mode;
+ }
+ 
+@@ -415,6 +549,18 @@ int mergeTiles(const u8* srcGrid, u32 gx, u32 gy, Rect* out, int max) {
+     return n;
+ }
+ 
++void unionRect(android::Rect* a, const android::Rect& b) {
++    if (b.isEmpty()) return;
++    if (a->isEmpty()) {
++        *a = b;
++        return;
++    }
++    a->left = std::min(a->left, b.left);
++    a->top = std::min(a->top, b.top);
++    a->right = std::max(a->right, b.right);
++    a->bottom = std::max(a->bottom, b.bottom);
++}
++
+ void alignRect(Rect* r) {
+     constexpr u32 kAlign = 8u;
+     u32 l = r->left & ~(kAlign - 1u);
+@@ -429,6 +575,77 @@ void alignRect(Rect* r) {
+     r->h = b - t;
+ }
+ 
++// Wacom digitizer raw ranges (landscape panel space, from wacom-remap.c).
++constexpr u32 kWacomMaxX = 20967u;
++constexpr u32 kWacomMaxY = 15725u;
++
++void penMapXy(u32 rawX, u32 rawY, int flip, u32* ox, u32* oy) {
++    if (rawX > kWacomMaxX) rawX = kWacomMaxX;
++    if (rawY > kWacomMaxY) rawY = kWacomMaxY;
++    u32 x = static_cast<u32>(static_cast<u64>(rawX) * (kWidth - 1u) / kWacomMaxX);
++    u32 y = static_cast<u32>(static_cast<u64>(rawY) * (kHeight - 1u) / kWacomMaxY);
++    if (flip & 1) x = (kWidth - 1u) - x;
++    if (flip & 2) y = (kHeight - 1u) - y;
++    if (flip & 4) {
++        u32 tx = static_cast<u32>(static_cast<u64>(rawY) * (kWidth - 1u) / kWacomMaxY);
++        u32 ty = static_cast<u32>(static_cast<u64>(rawX) * (kHeight - 1u) / kWacomMaxX);
++        if (flip & 1) tx = (kWidth - 1u) - tx;
++        if (flip & 2) ty = (kHeight - 1u) - ty;
++        x = tx;
++        y = ty;
++    }
++    *ox = x;
++    *oy = y;
++}
++
++// Input already in Android portrait space (1404x1872 -> uinput stylus);
++// rotate into the landscape EBC framebuffer.
++void penMapPortrait(u32 rawX, u32 rawY, int flip, u32* ox, u32* oy) {
++    u32 x = rawY < kWidth ? rawY : kWidth - 1u;
++    u32 yraw = rawX < kHeight ? rawX : kHeight - 1u;
++    u32 y = (kHeight - 1u) - yraw;
++    if (flip & 1) x = (kWidth - 1u) - x;
++    if (flip & 2) y = (kHeight - 1u) - y;
++    *ox = x;
++    *oy = y;
++}
++
++void penStamp(u8* buf, int cx, int cy, int r, u32 color) {
++    u32* base = reinterpret_cast<u32*>(buf);
++    const int r2 = r * r;
++    for (int dy = -r; dy <= r; dy++) {
++        const int y = cy + dy;
++        if (y < 0 || y >= static_cast<int>(kHeight)) continue;
++        u32* row = base + static_cast<size_t>(y) * kWidth;
++        for (int dx = -r; dx <= r; dx++) {
++            const int x = cx + dx;
++            if (x < 0 || x >= static_cast<int>(kWidth)) continue;
++            if (dx * dx + dy * dy <= r2) row[x] = color;
++        }
++    }
++}
++
++void penDrawSeg(u8* buf, int x0, int y0, int x1, int y1, int r, u32 color) {
++    int dx = x1 > x0 ? x1 - x0 : x0 - x1;
++    int dy = y1 > y0 ? y1 - y0 : y0 - y1;
++    const int sx = x0 < x1 ? 1 : -1;
++    const int sy = y0 < y1 ? 1 : -1;
++    int err = dx - dy;
++    for (;;) {
++        penStamp(buf, x0, y0, r, color);
++        if (x0 == x1 && y0 == y1) break;
++        const int e2 = err * 2;
++        if (e2 > -dy) {
++            err -= dy;
++            x0 += sx;
++        }
++        if (e2 < dx) {
++            err += dx;
++            y0 += sy;
++        }
++    }
++}
++
+ void copyRectToEbc(const u8* src, u8* dst, const Rect& r) {
+     const size_t rowBytes = static_cast<size_t>(r.w) * kPixelBytes;
+     const size_t stride = static_cast<size_t>(kWidth) * kPixelBytes;
+@@ -438,6 +655,271 @@ void copyRectToEbc(const u8* src, u8* dst, const Rect& r) {
+     }
+ }
+ 
++// One-shot listener for SurfaceFlinger's own screenshot capture.
++class SinkCaptureListener : public gui::BnScreenCaptureListener {
++public:
++    binder::Status onScreenCaptureCompleted(const gui::ScreenCaptureResults& results) override {
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            mResults = results;
++            mDone = true;
++        }
++        mCv.notify_all();
++        return binder::Status::ok();
++    }
++
++    bool waitFor(gui::ScreenCaptureResults* out, long timeoutMs) {
++        std::unique_lock<std::mutex> lock(mMutex);
++        if (!mCv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&] { return mDone; })) {
++            return false;
++        }
++        *out = mResults;
++        return true;
++    }
++
++private:
++    std::mutex mMutex;
++    std::condition_variable mCv;
++    bool mDone = false;
++    gui::ScreenCaptureResults mResults;
++};
++
++inline u8 lumaFromRgba(const u8* p) {
++    return static_cast<u8>((static_cast<u32>(p[0]) * 77u + static_cast<u32>(p[1]) * 151u +
++                            static_cast<u32>(p[2]) * 28u) >> 8);
++}
++
++// Convert a range of source rows of a SurfaceFlinger screenshot (portrait
++// 1404x1872, CCW-rotated like ebc-bridge-fast) into the sink's landscape
++// 1872x1404 luma buffer. Ranges are independent so the conversion can be
++// spread across the big cluster.
++void convertScreenshotRows(const u8* base, u32 w, u32 stride, u8* dst, u32 rowStart,
++                           u32 rowEnd, u32 xStart, u32 xEnd, bool transpose) {
++    if (xStart >= xEnd || rowStart >= rowEnd) return;
++    // Align the horizontal range to 16 pixels (extra pixels are harmless: they
++    // come from the same full-frame screenshot).
++    u32 xs = xStart & ~15u;
++    u32 xe = std::min<u32>(w, (xEnd + 15u) & ~15u);
++    if (!transpose) {
++        for (u32 y = rowStart; y < rowEnd; y++) {
++            const u8* src = base + static_cast<size_t>(y) * stride * kPixelBytes;
++            u8* out = dst + static_cast<size_t>(y) * kWidth;
++#if defined(__aarch64__)
++            u32 x = xs;
++            for (; x + 16 <= xe; x += 16) {
++                const uint8x16x4_t p = vld4q_u8(src + x * kPixelBytes);
++                const uint16x8_t r0 = vmovl_u8(vget_low_u8(p.val[0]));
++                const uint16x8_t g0 = vmovl_u8(vget_low_u8(p.val[1]));
++                const uint16x8_t b0 = vmovl_u8(vget_low_u8(p.val[2]));
++                const uint16x8_t y0 = vshrq_n_u16(
++                        vmlaq_n_u16(vmlaq_n_u16(vmulq_n_u16(r0, 77), g0, 151), b0, 28), 8);
++                const uint16x8_t r1 = vmovl_u8(vget_high_u8(p.val[0]));
++                const uint16x8_t g1 = vmovl_u8(vget_high_u8(p.val[1]));
++                const uint16x8_t b1 = vmovl_u8(vget_high_u8(p.val[2]));
++                const uint16x8_t y1 = vshrq_n_u16(
++                        vmlaq_n_u16(vmlaq_n_u16(vmulq_n_u16(r1, 77), g1, 151), b1, 28), 8);
++                vst1_u8(out + x, vmovn_u16(y0));
++                vst1_u8(out + x + 8, vmovn_u16(y1));
++            }
++            for (; x < xe; x++) out[x] = lumaFromRgba(src + x * kPixelBytes);
++#else
++            for (u32 x = xs; x < xe; x++) out[x] = lumaFromRgba(src + x * kPixelBytes);
++#endif
++        }
++        return;
++    }
++    const u32 srcW = w;
++    // Source rows map to destination columns. Read each source row
++    // sequentially (NEON at 16 pixels) and scatter its luma bytes into one
++    // column of every destination row: only ~1404 cache lines (~90 KB) are
++    // live at once, instead of thrashing the TLB across all 1872 rows once
++    // per destination tile as the old tiled transpose did.
++    for (u32 sy = rowStart; sy < rowEnd; sy++) {
++        const u8* srow = base + static_cast<size_t>(sy) * stride * kPixelBytes;
++        u32 x = xs;
++#if defined(__aarch64__)
++        for (; x + 16u <= xe; x += 16u) {
++            const uint8x16x4_t p = vld4q_u8(srow + static_cast<size_t>(x) * kPixelBytes);
++            const uint16x8_t r0 = vmovl_u8(vget_low_u8(p.val[0]));
++            const uint16x8_t g0 = vmovl_u8(vget_low_u8(p.val[1]));
++            const uint16x8_t b0 = vmovl_u8(vget_low_u8(p.val[2]));
++            const uint16x8_t y0 = vshrq_n_u16(
++                    vmlaq_n_u16(vmlaq_n_u16(vmulq_n_u16(r0, 77), g0, 151), b0, 28), 8);
++            const uint16x8_t r1 = vmovl_u8(vget_high_u8(p.val[0]));
++            const uint16x8_t g1 = vmovl_u8(vget_high_u8(p.val[1]));
++            const uint16x8_t b1 = vmovl_u8(vget_high_u8(p.val[2]));
++            const uint16x8_t y1 = vshrq_n_u16(
++                    vmlaq_n_u16(vmlaq_n_u16(vmulq_n_u16(r1, 77), g1, 151), b1, 28), 8);
++            alignas(16) u8 lum[16];
++            vst1q_u8(lum, vcombine_u8(vmovn_u16(y0), vmovn_u16(y1)));
++            for (u32 i = 0; i < 16u; i++) {
++                const u32 ly = srcW - 1u - (x + i);
++                dst[static_cast<size_t>(ly) * kWidth + sy] = lum[i];
++            }
++        }
++#endif
++        for (; x < xe; x++) {
++            const u32 ly = srcW - 1u - x;
++            dst[static_cast<size_t>(ly) * kWidth + sy] =
++                    lumaFromRgba(srow + static_cast<size_t>(x) * kPixelBytes);
++        }
++    }
++}
++
++// Persistent big-cluster workers for the screenshot luma conversion. The
++// transpose pass is memory-latency bound on one core (~15-22 ms); spreading
++// source rows over the big cluster cuts it to a few ms and trims the capture
++// stage of every normal UI update.
++class LumaPool {
++public:
++    static LumaPool& get() {
++        static LumaPool* sPool = new LumaPool();
++        return *sPool;
++    }
++
++    void convert(const u8* base, u32 w, u32 stride, u8* dst, u32 rowStart, u32 rowEnd,
++                 u32 xStart, u32 xEnd, bool transpose) {
++        Task t;
++        t.base = base;
++        t.w = w;
++        t.stride = stride;
++        t.dst = dst;
++        t.transpose = transpose;
++        t.rowStart = rowStart;
++        t.rowEnd = rowEnd;
++        t.xStart = xStart;
++        t.xEnd = xEnd;
++        t.chunkSize = 48;
++        const u32 rows = rowEnd - rowStart;
++        t.nchunks = (rows + t.chunkSize - 1) / t.chunkSize;
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            mTask = &t;
++            mGen++;
++        }
++        mCv.notify_all();
++        process(&t);
++        {
++            std::unique_lock<std::mutex> lock(mMutex);
++            mDoneCv.wait(lock, [&] { return t.done == kWorkers; });
++            mTask = nullptr;
++        }
++    }
++
++private:
++    static constexpr int kWorkers = 3;
++
++    struct Task {
++        const u8* base = nullptr;
++        u32 w = 0, stride = 0;
++        u8* dst = nullptr;
++        bool transpose = false;
++        u32 rowStart = 0, rowEnd = 0;
++        u32 xStart = 0, xEnd = 0;
++        u32 chunkSize = 48;
++        u32 nchunks = 0;
++        std::atomic<u32> next{0};
++        int done = 0;
++    };
++
++    static void process(Task* t) {
++        for (;;) {
++            const u32 c = t->next.fetch_add(1, std::memory_order_relaxed);
++            if (c >= t->nchunks) break;
++            const u32 r0 = t->rowStart + c * t->chunkSize;
++            const u32 r1 = std::min(t->rowEnd, r0 + t->chunkSize);
++            if (r0 < r1) {
++                convertScreenshotRows(t->base, t->w, t->stride, t->dst, r0, r1, t->xStart,
++                                      t->xEnd, t->transpose);
++            }
++        }
++    }
++
++    LumaPool() {
++        for (int i = 0; i < kWorkers; i++) {
++            mThreads[i] = std::thread([this, i] { worker(i); });
++        }
++    }
++
++    ~LumaPool() {
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            mStop = true;
++        }
++        mCv.notify_all();
++        for (int i = 0; i < kWorkers; i++) {
++            if (mThreads[i].joinable()) mThreads[i].join();
++        }
++    }
++
++    void worker(int idx) {
++        char name[16];
++        snprintf(name, sizeof(name), "EinkEpdLuma%d", idx);
++        pinToBigCluster(name, 0);
++        u64 seen = 0;
++        for (;;) {
++            Task* t = nullptr;
++            {
++                std::unique_lock<std::mutex> lock(mMutex);
++                mCv.wait(lock, [&] { return mStop || mGen != seen; });
++                if (mStop) return;
++                seen = mGen;
++                t = mTask;
++            }
++            if (t != nullptr) process(t);
++            {
++                std::lock_guard<std::mutex> lock(mMutex);
++                if (t != nullptr) t->done++;
++            }
++            mDoneCv.notify_all();
++        }
++    }
++
++    std::mutex mMutex;
++    std::condition_variable mCv;
++    std::condition_variable mDoneCv;
++    bool mStop = false;
++    u64 mGen = 0;
++    Task* mTask = nullptr;
++    std::thread mThreads[kWorkers];
++};
++
++// Convert a SurfaceFlinger screenshot (portrait 1404x1872, CCW-rotated like
++// ebc-bridge-fast) into the sink's landscape 1872x1404 luma buffer. The
++// row/x ranges select the portion to convert (partial damage); the caller has
++// copied the rest from the previous luma frame.
++bool convertScreenshotToLuma(const sp<GraphicBuffer>& buffer, u8* dst, u32 rowStart,
++                             u32 rowEnd, u32 xStart, u32 xEnd) {
++    if (buffer == nullptr) return false;
++    const u32 w = buffer->getWidth();
++    const u32 h = buffer->getHeight();
++    const u32 stride = buffer->getStride();
++    const int32_t fmt = buffer->getPixelFormat();
++    if (fmt != PIXEL_FORMAT_RGBA_8888 && fmt != PIXEL_FORMAT_RGBX_8888) return false;
++    if (stride < w) return false;
++    bool transpose;
++    if (w == kWidth && h == kHeight) {
++        transpose = false;
++    } else if (w == kHeight && h == kWidth) {
++        transpose = true;
++    } else {
++        return false;
++    }
++    void* raw = nullptr;
++    if (buffer->lock(GRALLOC_USAGE_SW_READ_OFTEN, &raw) != OK || raw == nullptr) return false;
++    const u8* base = static_cast<const u8*>(raw);
++    const int threads = base::GetIntProperty("debug.sf.eink_sink.luma_threads", 3);
++    if (threads > 0) {
++        LumaPool::get().convert(base, w, stride, dst, rowStart, rowEnd, xStart, xEnd,
++                                transpose);
++    } else {
++        convertScreenshotRows(base, w, stride, dst, rowStart, rowEnd, xStart, xEnd,
++                              transpose);
++    }
++    buffer->unlock();
++    return true;
++}
++
+ } // namespace
+ 
+ struct EinkEpdSink::Impl {
+@@ -457,13 +939,33 @@ struct EinkEpdSink::Impl {
+         bool copyFull = false;
+         long minIv = 0;
+         long capMs = 0;
+-        long convMs = 0;
++        long fenceMs = 0;
++        long lumaMs = 0;
++        long prodMs = 0;
++        long submitMs = 0;  // SF submitFrame() time (steady_clock ms)
++        long prodDoneMs = 0;
++        bool idleCleanup = false;
++        bool penResync = false;
++        // Pen-exit resync restored directly from mPenCleanBg (no app luma was
++        // available, e.g. a static screen that never submits a new frame).
++        bool cleanShadow = false;
++        u64 penSeq = 0;
++        // Raw pen ink area covered since the previous resync; used instead of
++        // the full resync rect for ghost-energy accounting so one stroke does
++        // not trigger an immediate full-screen GC16 cleanup.
++        Rect penGhost{};
+     };
+ 
+     struct LumaSlot {
+         LumaState state = LumaState::Free;
+         u64 seq = 0;
+         long capMs = 0;
++        long fenceMs = 0;
++        long lumaMs = 0;
++        long submitMs = 0;
++        // Damage this slot's content covers, carried forward when a slot is
++        // recycled so no change is ever lost.
++        android::Rect damage;
+         std::unique_ptr<u8[]> data;
+     };
+ 
+@@ -477,12 +979,25 @@ struct EinkEpdSink::Impl {
+ 
+     bool mStarted = false;
+     bool mStop = false;
++    std::atomic<long> mLastSubmitMs{0};
++    std::atomic<long> mLastActivityMs{0};
++    std::atomic<bool> mDisplayOn{true};
++    std::atomic<bool> mIoctlBusy{false};
++    std::atomic<bool> mForceFullFrame{false};
++    std::atomic<bool> mResetSchemeOnWake{false};
++    std::atomic<u32> mSleepPhotoIdx{0};
++
++    // Compositor damage hint (self-capture), guarded by mDamageMutex.
++    std::mutex mDamageMutex;
++    std::condition_variable mDamageCv;
++    android::Rect mSfDamageRect{};
+ 
+     // SF thread -> capture thread
+-    bool mCaptureBusy = false;
+     bool mHavePendingCapture = false;
+     sp<GraphicBuffer> mPendingBuffer;
+     base::unique_fd mPendingFence;
++    long mPendingSubmitMs = 0;
++    android::Rect mPendingDamage;
+ 
+     // Luma ring (3 x 1872x1404 bytes)
+     LumaSlot mLuma[3];
+@@ -499,18 +1014,209 @@ struct EinkEpdSink::Impl {
+     // Producer-owned state
+     u8 mGammaLut[256];
+     int mGamma = 100;
+-    int mContrast = 100;
++    int mContrast = 133;
+     u64 mTileHash[kGridY][kGridX];
+     bool mHashesValid = false;
+ 
+     std::thread mCaptureThread;
++    std::thread mScreenshotThread;
+     std::thread mProducerThread;
+     std::thread mIoctlThread;
++    std::thread mPenThread;
++
++    // Pen fast-ink path (ported from ebc-bridge-fast-a16.c): the pen thread
++    // renders every segment into a shadow of what the panel shows, coalescing
++    // dirty regions in the shadow; the ioctl thread submits them as DU updates
++    // ahead of (and while pausing) normal frame jobs.
++    struct PenPending {
++        bool valid = false;
++        Rect rect;
++        u32 flags = kFlagHandwrite | kFlagDither;
++    };
++    u8* mPenBg = nullptr;      // EBC-format shadow including live raw ink
++    u8* mPenCleanBg = nullptr; // EBC-format shadow of clean app frame only
++    PenPending mPenPending;    // guarded by mMutex
++    Rect mPenGhostRect;        // union of raw pen rects since last resync; guarded by mMutex
++    std::atomic<bool> mPenBusy{false};
++    std::atomic<long> mPenUpMs{0};
++    std::atomic<long> mLastDamageMs{0};
++    std::atomic<u64> mPenStrokeSeq{0};
++    std::atomic<u64> mPenResyncDoneSeq{0};
++    // A frame job was dropped for pen input after tile hashes had already
++    // been advanced. Force the next pen resync to be a full-frame copy so
++    // stale mPenBg/mPenCleanBg shadow pixels cannot survive into later strokes.
++    std::atomic<bool> mPenFullResyncNeeded{false};
++    // Input-aware cleanup / capture gating: last touch/key/pen event time.
++    std::atomic<long> mLastInputMs{0};
++    // Control job completion feedback (idle cleanup reset vs. dropped).
++    std::atomic<u64> mControlDone{0};
++    std::atomic<bool> mControlRan{false};
++    // Per-stroke pen timing (diagnostics).
++    std::atomic<long> mPenDownMs{0};
++    std::atomic<long> mPenFirstLatMs{-1};
++    std::atomic<long> mPenLastSubmitMs{0};
++    std::atomic<long> mPenGapMaxMs{0};
++    std::atomic<u64> mPenUpdateCount{0};
+ 
+     // Ioctl thread-owned state
+     int mEbcFd = -1;
+     u8* mEbc = nullptr;
+     u32 mMarker = 0;
++    int mStatusFd = -1;
++
++    // Reads the EPDC queue counters frame[submitted:completed] from
++    // /sys/devices/sepdc/status; the difference is the driver queue depth.
++    bool readQ(u32* sub, u32* done) {
++        if (mStatusFd < 0) return false;
++        char buf[256];
++        const ssize_t n = pread(mStatusFd, buf, sizeof(buf) - 1, 0);
++        if (n <= 0) return false;
++        buf[n] = 0;
++        const char* p = strstr(buf, "frame[");
++        if (p == nullptr) return false;
++        return sscanf(p, "frame[%u:%u]", sub, done) == 2;
++    }
++
++    bool benchEnabled() const {
++        return base::GetBoolProperty("debug.sf.eink_sink.bench", false);
++    }
++
++    // True while a stroke is active or just ended; UI capture/composition is
++    // paused so pen updates own the EPDC queue and the app gets a moment to
++    // render the finished stroke before the next captured frame replaces raw
++    // ink in the shadow.
++    bool penHoldUi() const {
++        if (mPenBusy.load(std::memory_order_acquire)) return true;
++        const long up = mPenUpMs.load(std::memory_order_acquire);
++        if (up == 0) return false;
++        const long now = nowMs();
++        const long resume = std::max<long>(
++                0, base::GetIntProperty("debug.sf.eink_pen.resume_ms",
++                                        static_cast<int>(kPenResumeDelayMs)));
++        if (now - up < resume) return true;
++        if (base::GetBoolProperty("debug.sf.eink_pen.wait_app_frame", true)) {
++            const long maxWait = std::max<long>(
++                    resume, base::GetIntProperty("debug.sf.eink_pen.app_frame_max_ms",
++                                                 static_cast<int>(kPenAppFrameMaxMs)));
++            if (now - up < maxWait &&
++                mLastDamageMs.load(std::memory_order_relaxed) <= up + resume) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    bool penLogEnabled() const {
++        return base::GetBoolProperty("debug.sf.eink_pen.log", false) || logEnabled();
++    }
++
++    void beginPenStroke() {
++        // Keep mPenBg cumulative while writing rapidly: if the previous stroke's
++        // app frame has not landed yet, restoring mPenCleanBg here erases already
++        // drawn letters inside mPenGhostRect. Both mPenBg and mPenCleanBg are
++        // refreshed from the real app frame in ioctlLoop once resync commits.
++        const long now = nowMs();
++        mPenDownMs.store(now, std::memory_order_relaxed);
++        mPenFirstLatMs.store(-1, std::memory_order_relaxed);
++        mPenLastSubmitMs.store(0, std::memory_order_relaxed);
++        mPenGapMaxMs.store(0, std::memory_order_relaxed);
++        mPenUpdateCount.store(0, std::memory_order_relaxed);
++        mLastInputMs.store(now, std::memory_order_relaxed);
++        mPenBusy.store(true, std::memory_order_release);
++        mCv.notify_all();
++    }
++
++    void endPenStroke() {
++        const long now = nowMs();
++        mLastInputMs.store(now, std::memory_order_relaxed);
++        mPenUpMs.store(now, std::memory_order_release);
++        mPenBusy.store(false, std::memory_order_release);
++        mPenStrokeSeq.fetch_add(1, std::memory_order_release);
++        if (penLogEnabled()) {
++            const long down = mPenDownMs.load(std::memory_order_relaxed);
++            ALOGI("pen stroke dur=%ldms updates=%llu first=%ldms gapmax=%ldms",
++                  now - down,
++                  static_cast<unsigned long long>(
++                          mPenUpdateCount.load(std::memory_order_relaxed)),
++                  mPenFirstLatMs.load(std::memory_order_relaxed),
++                  mPenGapMaxMs.load(std::memory_order_relaxed));
++        }
++        mCv.notify_all();
++    }
++
++    // Fresh EPDC queue depth from /sys/devices/sepdc/status. Also called from
++    // the SF main thread by wantsCapture(); the sysfs read is a few us.
++    u32 queueDepth() const {
++        static const int fd = open("/sys/devices/sepdc/status", O_RDONLY | O_CLOEXEC);
++        if (fd < 0) return 0;
++        char buf[256];
++        const ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
++        if (n <= 0) return 0;
++        buf[n] = 0;
++        u32 sub = 0, done = 0;
++        const char* p = strstr(buf, "frame[");
++        if (p == nullptr || sscanf(p, "frame[%u:%u]", &sub, &done) != 2) return 0;
++        return sub > done ? sub - done : 0;
++    }
++
++    // Windowed app/panel throughput counters, owned by the ioctl thread.
++    // app fps  = sink frame jobs per second (SF compositions captured)
++    // panel    = EPDC frames completed per second (frame[submitted:completed])
++    struct Bench {
++        long startMs = 0;
++        u32 sub0 = 0, done0 = 0;
++        u64 frames = 0, upd = 0, area = 0;
++        long latSum = 0, latMax = 0;
++        int latN = 0;
++        long dtSum = 0;
++        u32 qmax = 0;
++    } mBench;
++
++    void benchAccum(u32 w, u32 h, long dt, long latMs, bool firstRect) {
++        u32 sub = 0, done = 0;
++        if (readQ(&sub, &done) && sub > done && sub - done > mBench.qmax) {
++            mBench.qmax = sub - done;
++        }
++        mBench.upd++;
++        mBench.area += static_cast<u64>(w) * h;
++        mBench.dtSum += dt;
++        if (firstRect) {
++            mBench.latSum += latMs;
++            mBench.latN++;
++            if (latMs > mBench.latMax) mBench.latMax = latMs;
++        }
++    }
++
++    void benchFrame() { mBench.frames++; }
++
++    void benchTick() {
++        const long now = nowMs();
++        u32 sub = 0, done = 0;
++        readQ(&sub, &done);
++        if (mBench.startMs == 0) {
++            mBench = Bench();
++            mBench.startMs = now;
++            mBench.sub0 = sub;
++            mBench.done0 = done;
++            return;
++        }
++        const long win = now - mBench.startMs;
++        if (win < 5000) return;
++        const u32 dframe = done >= mBench.done0 ? done - mBench.done0 : 0;
++        ALOGI("bench win=%ldms frames=%llu upd=%llu area=%llupx sf=%.1ffps panel=%ufrm/s "
++              "qmax=%u lat_avg=%ld lat_max=%ld dt_avg=%ld",
++              win, static_cast<unsigned long long>(mBench.frames),
++              static_cast<unsigned long long>(mBench.upd),
++              static_cast<unsigned long long>(mBench.area),
++              static_cast<double>(mBench.frames) * 1000.0 / static_cast<double>(win),
++              dframe * 1000u / static_cast<u32>(std::max(1L, win)),
++              mBench.qmax, mBench.latN ? mBench.latSum / mBench.latN : 0, mBench.latMax,
++              mBench.upd ? mBench.dtSum / static_cast<long>(mBench.upd) : 0);
++        mBench = Bench();
++        mBench.startMs = now;
++        mBench.sub0 = sub;
++        mBench.done0 = done;
++    }
+ 
+     ~Impl() {
+         {
+@@ -519,8 +1225,14 @@ struct EinkEpdSink::Impl {
+         }
+         mCv.notify_all();
+         if (mCaptureThread.joinable()) mCaptureThread.join();
++        if (mScreenshotThread.joinable()) mScreenshotThread.join();
+         if (mProducerThread.joinable()) mProducerThread.join();
+         if (mIoctlThread.joinable()) mIoctlThread.join();
++        if (mPenThread.joinable()) mPenThread.join();
++        delete[] mPenBg;
++        mPenBg = nullptr;
++        delete[] mPenCleanBg;
++        mPenCleanBg = nullptr;
+     }
+ 
+     void ensureStarted() {
+@@ -529,32 +1241,343 @@ struct EinkEpdSink::Impl {
+         mStarted = true;
+         ensureMiscDir();
+         initTables();
++        mLastInputMs.store(nowMs(), std::memory_order_relaxed);
+         for (auto& slot : mLuma) {
+             slot.data.reset(new u8[kLumaBytes]);
+         }
+         for (auto& slot : mStage) {
+             slot.data.reset(new u8[kEbcBytes]);
+         }
+-        buildGammaLut(100, 100);
+-        mCaptureThread = std::thread(&Impl::captureLoop, this);
++        buildGammaLut(100, 133);
++        mPenBg = new u8[kEbcBytes];
++        memset(mPenBg, 0xff, kEbcBytes);
++        mPenCleanBg = new u8[kEbcBytes];
++        memset(mPenCleanBg, 0xff, kEbcBytes);
++        if (base::GetBoolProperty("debug.sf.eink_sink.self_capture", false)) {
++            mScreenshotThread = std::thread(&Impl::screenshotLoop, this);
++        } else {
++            mCaptureThread = std::thread(&Impl::captureLoop, this);
++        }
+         mProducerThread = std::thread(&Impl::producerLoop, this);
+         mIoctlThread = std::thread(&Impl::ioctlLoop, this);
++        mPenThread = std::thread(&Impl::penLoop, this);
+     }
+ 
+-    void submit(const sp<GraphicBuffer>& buffer, base::unique_fd fence) {
++    void submit(const sp<GraphicBuffer>& buffer, base::unique_fd fence,
++                const android::Rect& damage) {
+         ensureStarted();
++        mLastSubmitMs.store(nowMs());
+         {
+-            std::unique_lock<std::mutex> lock(mMutex);
+-            mCv.wait(lock, [&] { return !mCaptureBusy || mStop; });
++            std::lock_guard<std::mutex> lock(mMutex);
+             if (mStop) return;
++            // Never block the SF main thread: the capture thread keeps the
++            // latest frame only, and the shared_ptr keeps it alive past
++            // queueBuffer.
+             mPendingBuffer = buffer;
+             mPendingFence = std::move(fence);
++            mPendingSubmitMs = mLastSubmitMs.load(std::memory_order_relaxed);
++            mPendingDamage = damage;
+             mHavePendingCapture = true;
+-            mCaptureBusy = true;
+         }
+         mCv.notify_all();
+     }
+ 
++    void noteDamage(const android::Rect& damage) {
++        if (damage.isEmpty()) return;
++        if (!mDisplayOn.load(std::memory_order_relaxed)) return;
++        mLastDamageMs.store(nowMs(), std::memory_order_relaxed);
++        {
++            std::lock_guard<std::mutex> lock(mDamageMutex);
++            unionRect(&mSfDamageRect, damage);
++        }
++        mDamageCv.notify_all();
++    }
++
++    void setDisplayOn(bool on, int rotation = 0) {
++        bool was = mDisplayOn.exchange(on, std::memory_order_acq_rel);
++        if (was == on) return;
++        if (logEnabled()) ALOGI("display %s rot=%d", on ? "on" : "off", rotation);
++        if (!on) {
++            // Let any in-flight EPDC update and queued waveforms complete
++            // before SurfaceFlinger issues HWC setPowerMode(OFF). Blanking
++            // the vendor mdss/EPDC driver while a waveform is active can
++            // deadlock it in mdss_mdp_ctl_stop / mdss_fb_epdc, which blocks
++            // SurfaceFlinger and freezes the UI after the next wake.
++            const long t0 = nowMs();
++            long waited = 0;
++            while (waited < 800) {
++                if (!mIoctlBusy.load(std::memory_order_acquire) && queueDepth() == 0) break;
++                sleepMs(5);
++                waited = nowMs() - t0;
++            }
++            if (waited > 100 || logEnabled()) {
++                ALOGI("display off: waited %ld ms for EPDC idle (busy=%d q=%u)",
++                      waited, mIoctlBusy.load(std::memory_order_acquire) ? 1 : 0,
++                      queueDepth());
++            }
++            if (mEbcFd >= 0) {
++                u32 s = kSchemeNormal;
++                ioctl(mEbcFd, 0x7006, &s);
++                mResetSchemeOnWake.store(true, std::memory_order_release);
++                drawTimeoutSleepPhotoIfNeeded(rotation);
++            }
++            std::lock_guard<std::mutex> lock(mDamageMutex);
++            mSfDamageRect = android::Rect{};
++        }
++        mDamageCv.notify_all();
++        mCv.notify_all();
++    }
++
++    static const u8* glyph5x7(char c) {
++        static constexpr u8 kSpace[7] = {0, 0, 0, 0, 0, 0, 0};
++        struct Entry { char c; u8 r[7]; };
++        static constexpr Entry kFont[] = {
++            {'0', {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}}, {'1', {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}},
++            {'2', {0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}}, {'3', {0x1F,0x02,0x04,0x02,0x01,0x11,0x0E}},
++            {'4', {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}}, {'5', {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}},
++            {'6', {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}}, {'7', {0x1F,0x01,0x02,0x04,0x08,0x08,0x08}},
++            {'8', {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}}, {'9', {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}},
++            {':', {0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00}}, {',', {0x00,0x00,0x00,0x00,0x0C,0x04,0x08}},
++            {'%', {0x18,0x19,0x02,0x04,0x08,0x13,0x03}}, {'A', {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}},
++            {'B', {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}}, {'C', {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}},
++            {'D', {0x1C,0x12,0x11,0x11,0x11,0x12,0x1C}}, {'E', {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}},
++            {'F', {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}}, {'G', {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}},
++            {'H', {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}}, {'I', {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}},
++            {'J', {0x07,0x02,0x02,0x02,0x02,0x12,0x0C}}, {'K', {0x11,0x12,0x14,0x18,0x14,0x12,0x11}},
++            {'L', {0x10,0x10,0x10,0x10,0x10,0x10,0x1F}}, {'M', {0x11,0x1B,0x15,0x15,0x11,0x11,0x11}},
++            {'N', {0x11,0x19,0x15,0x13,0x11,0x11,0x11}}, {'O', {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}},
++            {'P', {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}}, {'Q', {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D}},
++            {'R', {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}}, {'S', {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}},
++            {'T', {0x1F,0x04,0x04,0x04,0x04,0x04,0x04}}, {'U', {0x11,0x11,0x11,0x11,0x11,0x11,0x0E}},
++            {'V', {0x11,0x11,0x11,0x11,0x11,0x0A,0x04}}, {'W', {0x11,0x11,0x11,0x15,0x15,0x1B,0x11}},
++            {'X', {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}}, {'Y', {0x11,0x11,0x0A,0x04,0x04,0x04,0x04}},
++            {'Z', {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}},
++        };
++        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
++        for (const auto& e : kFont) {
++            if (e.c == c) return e.r;
++        }
++        return kSpace;
++    }
++
++    static int readBatteryPct() {
++        FILE* f = fopen("/sys/class/power_supply/battery/capacity", "r");
++        if (f == nullptr) return -1;
++        int pct = -1;
++        if (fscanf(f, "%d", &pct) != 1) pct = -1;
++        fclose(f);
++        if (pct < 0) return -1;
++        return std::min(100, pct);
++    }
++
++    void drawTimeoutSleepPhotoIfNeeded(int rotation) {
++        if (mEbc == nullptr || mEbcFd < 0) return;
++        if (!base::GetBoolProperty("debug.sf.eink_sink.timeout_sleep", true)) return;
++        // Skip when physical power-button handshake already asked InkCenter to
++        // render its live sleep screen within the last 4 seconds.
++        struct stat ackSt{};
++        if (stat("/data/misc/note3-eink/power_ack", &ackSt) == 0) {
++            const time_t nowSec = time(nullptr);
++            if (nowSec >= ackSt.st_mtime && (nowSec - ackSt.st_mtime) < 4) {
++                ALOGI("timeout sleep: power_ack recent (%lds), keeping InkCenter screen",
++                      static_cast<long>(nowSec - ackSt.st_mtime));
++                return;
++            }
++        }
++        static constexpr const char* kSleepDir = "/data/misc/note3-eink/sleep_luma";
++        DIR* dir = opendir(kSleepDir);
++        if (dir == nullptr) return;
++        std::vector<std::string> files;
++        while (struct dirent* ent = readdir(dir)) {
++            const std::string name(ent->d_name);
++            if (name.size() > 5 && name.compare(name.size() - 5, 5, ".luma") == 0) {
++                std::string full = std::string(kSleepDir) + "/" + name;
++                struct stat st{};
++                if (stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
++                    static_cast<size_t>(st.st_size) == kLumaBytes) {
++                    files.push_back(std::move(full));
++                }
++            }
++        }
++        closedir(dir);
++        if (files.empty()) return;
++        std::sort(files.begin(), files.end());
++        const u32 idx = mSleepPhotoIdx.fetch_add(1, std::memory_order_relaxed) %
++                static_cast<u32>(files.size());
++        FILE* f = fopen(files[idx].c_str(), "rb");
++        if (f == nullptr) return;
++        std::unique_ptr<u8[]> fileLuma(new u8[kLumaBytes]);
++        const size_t got = fread(fileLuma.get(), 1, kLumaBytes, f);
++        fclose(f);
++        if (got != kLumaBytes) return;
++
++        // Files on disk are physical 1872x1404 (ROTATE_90 of portrait 1404x1872).
++        // Decode in upright logical coordinates matching active rotation so both
++        // photo and clock/date/battery bar sit right-side up in every orientation.
++        const int rot = rotation & 3;
++        const bool isLandscape = (rot == 1 || rot == 3);
++        const u32 logW = isLandscape ? kWidth : kHeight;
++        const u32 logH = isLandscape ? kHeight : kWidth;
++        const u32 barH = isLandscape ? 132u : 156u;
++        const u32 photoH = logH - barH;
++        std::unique_ptr<u8[]> logBuf(new u8[kLumaBytes]);
++
++        auto samplePortrait = [&](u32 px, u32 py) -> u8 {
++            // fileLuma is ROTATE_90 of portrait (1404x1872): physX=py, physY=1403-px.
++            const u32 fx = std::min<u32>(py, kWidth - 1u);
++            const u32 fy = std::min<u32>(kHeight - 1u - px, kHeight - 1u);
++            return fileLuma[static_cast<size_t>(fy) * kWidth + fx];
++        };
++
++        // Aspect-fill center crop from portrait 1404x1872 into logical logW x photoH.
++        const double sx = static_cast<double>(kHeight) / static_cast<double>(logW);
++        const double sy = static_cast<double>(kWidth) / static_cast<double>(photoH);
++        const double step = std::min(sx, sy);
++        const double offX = (static_cast<double>(kHeight) - step * static_cast<double>(logW)) * 0.5;
++        const double offY = (static_cast<double>(kWidth) - step * static_cast<double>(photoH)) * 0.5;
++        for (u32 y = 0; y < photoH; y++) {
++            const u32 py = std::min<u32>(kWidth - 1u, static_cast<u32>(offY + y * step));
++            u8* dstRow = logBuf.get() + static_cast<size_t>(y) * logW;
++            for (u32 x = 0; x < logW; x++) {
++                const u32 px = std::min<u32>(kHeight - 1u, static_cast<u32>(offX + x * step));
++                dstRow[x] = samplePortrait(px, py);
++            }
++        }
++        // White Polaroid footer bar + crisp 2 px divider line.
++        memset(logBuf.get() + static_cast<size_t>(photoH) * logW, 0xff,
++               static_cast<size_t>(barH) * logW);
++        for (u32 y = photoH; y < std::min(logH, photoH + 2u); y++) {
++            memset(logBuf.get() + static_cast<size_t>(y) * logW, 0x20, logW);
++        }
++
++        auto drawText = [&](u32 x0, u32 y0, const char* s, u32 scale, u8 color) {
++            u32 cx = x0;
++            for (const char* p = s; *p != '\0'; p++) {
++                const u8* g = glyph5x7(*p);
++                for (u32 row = 0; row < 7u; row++) {
++                    for (u32 col = 0; col < 5u; col++) {
++                        if ((g[row] & (1u << (4u - col))) == 0) continue;
++                        for (u32 dy = 0; dy < scale; dy++) {
++                            const u32 py = y0 + row * scale + dy;
++                            if (py >= logH) continue;
++                            u8* rptr = logBuf.get() + static_cast<size_t>(py) * logW;
++                            for (u32 dx = 0; dx < scale; dx++) {
++                                const u32 px = cx + col * scale + dx;
++                                if (px < logW) rptr[px] = color;
++                            }
++                        }
++                    }
++                }
++                cx += 6u * scale;
++            }
++        };
++        auto fillRect = [&](u32 x0, u32 y0, u32 w, u32 h, u8 color) {
++            for (u32 y = y0; y < std::min(logH, y0 + h); y++) {
++                u8* rptr = logBuf.get() + static_cast<size_t>(y) * logW;
++                for (u32 x = x0; x < std::min(logW, x0 + w); x++) rptr[x] = color;
++            }
++        };
++
++        time_t nowSec = time(nullptr);
++        struct tm tmBuf{};
++        localtime_r(&nowSec, &tmBuf);
++        char timeStr[16], dateStr[32];
++        strftime(timeStr, sizeof(timeStr), "%H:%M", &tmBuf);
++        strftime(dateStr, sizeof(dateStr), "%a, %b %d", &tmBuf);
++        const int bat = readBatteryPct();
++
++        const u32 padX = isLandscape ? 56u : 48u;
++        const u32 tScale = isLandscape ? 9u : 10u;
++        const u32 dScale = isLandscape ? 4u : 5u;
++        const u32 tY = photoH + (barH - 7u * tScale) / 2u;
++        const u32 dY = photoH + (barH - 7u * dScale) / 2u + 4u;
++        drawText(padX, tY, timeStr, tScale, 0x00);
++        const u32 dateX = padX + static_cast<u32>(strlen(timeStr)) * 6u * tScale + 40u;
++        drawText(dateX, dY, dateStr, dScale, 0x40);
++
++        if (bat >= 0) {
++            char batStr[16];
++            snprintf(batStr, sizeof(batStr), "%d%%", bat);
++            const u32 bScale = dScale;
++            const u32 bTextW = static_cast<u32>(strlen(batStr)) * 6u * bScale;
++            const u32 iconW = 64u;
++            const u32 iconH = 30u;
++            const u32 iconX = logW - padX - iconW - 8u;
++            const u32 iconY = photoH + (barH - iconH) / 2u;
++            const u32 bTextX = iconX - bTextW - 18u;
++            drawText(bTextX, photoH + (barH - 7u * bScale) / 2u + 2u, batStr, bScale, 0x20);
++            // Crisp battery outline + terminal nub + fill.
++            fillRect(iconX, iconY, iconW, 3u, 0x00);
++            fillRect(iconX, iconY + iconH - 3u, iconW, 3u, 0x00);
++            fillRect(iconX, iconY, 3u, iconH, 0x00);
++            fillRect(iconX + iconW - 3u, iconY, 3u, iconH, 0x00);
++            fillRect(iconX + iconW, iconY + 8u, 6u, iconH - 16u, 0x00);
++            const u32 maxFill = iconW - 12u;
++            const u32 fillW = (maxFill * static_cast<u32>(bat)) / 100u;
++            if (fillW > 0) fillRect(iconX + 6u, iconY + 6u, fillW, iconH - 12u, 0x00);
++        }
++
++        // Rotate upright logical buffer back into physical 1872x1404 panel space.
++        std::unique_ptr<u8[]> luma(new u8[kLumaBytes]);
++        if (rot == 1) {
++            memcpy(luma.get(), logBuf.get(), kLumaBytes);
++        } else if (rot == 3) {
++            for (u32 y = 0; y < logH; y++) {
++                const u8* srow = logBuf.get() + static_cast<size_t>(y) * logW;
++                u8* drow = luma.get() + static_cast<size_t>(kHeight - 1u - y) * kWidth;
++                for (u32 x = 0; x < logW; x++) drow[kWidth - 1u - x] = srow[x];
++            }
++        } else if (rot == 2) {
++            for (u32 y = 0; y < logH; y++) {
++                const u8* srow = logBuf.get() + static_cast<size_t>(y) * logW;
++                for (u32 x = 0; x < logW; x++) {
++                    luma[static_cast<size_t>(x) * kWidth + (kWidth - 1u - y)] = srow[x];
++                }
++            }
++        } else {
++            for (u32 y = 0; y < logH; y++) {
++                const u8* srow = logBuf.get() + static_cast<size_t>(y) * logW;
++                for (u32 x = 0; x < logW; x++) {
++                    luma[static_cast<size_t>(kHeight - 1u - x) * kWidth + y] = srow[x];
++                }
++            }
++        }
++
++        std::unique_ptr<u8[]> stage(new u8[kEbcBytes]);
++        // Direct 16-level smooth Bayer dither (no gamma/contrast crush).
++        const int savedGamma = mGamma;
++        const int savedContrast = mContrast;
++        mGamma = 100;
++        mContrast = 100;
++        convertRect(luma.get(), stage.get(), Rect{0, 0, kWidth, kHeight}, 2);
++        mGamma = savedGamma;
++        mContrast = savedContrast;
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            memcpy(mEbc, stage.get(), kEbcBytes);
++            if (mPenBg != nullptr) memcpy(mPenBg, stage.get(), kEbcBytes);
++            if (mPenCleanBg != nullptr) memcpy(mPenCleanBg, stage.get(), kEbcBytes);
++        }
++        EbcUpdate u{};
++        u.top = 0;
++        u.left = 0;
++        u.width = kWidth;
++        u.height = kHeight;
++        u.waveform_mode = kWaveGc16;
++        u.update_mode = kUpdateFull;
++        u.update_marker = ++mMarker;
++        u.temperature = kTempDefault;
++        u.flags = kFlagDither;
++        const long ret = ioctl(mEbcFd, 0x700c, &u);
++        ALOGI("timeout sleep: drew %s (%u/%zu) rot=%d time=%s bat=%d%% ret=%ld",
++              files[idx].c_str(), idx + 1, files.size(), rot, timeStr, bat, ret);
++        const long t0 = nowMs();
++        while (nowMs() - t0 < 600) {
++            if (queueDepth() == 0) break;
++            sleepMs(10);
++        }
++    }
++
+     void buildGammaLut(int gamma, int contrast) {
+         if (gamma < 0) gamma = 0;
+         if (gamma > 100) gamma = 100;
+@@ -582,10 +1605,15 @@ struct EinkEpdSink::Impl {
+         mContrast = contrast;
+     }
+ 
+-    bool captureToLuma(const sp<GraphicBuffer>& buffer, base::unique_fd fenceFd, u8* dst) {
++    bool captureToLuma(const sp<GraphicBuffer>& buffer, base::unique_fd fenceFd, u8* dst,
++                       long* fenceMs, long* lumaMs) {
++        *fenceMs = 0;
++        *lumaMs = 0;
+         if (fenceFd.get() >= 0) {
+             sp<Fence> fence = sp<Fence>::make(std::move(fenceFd));
++            const long f0 = nowMs();
+             status_t st = fence->wait(2000);
++            *fenceMs = nowMs() - f0;
+             if (st != NO_ERROR) {
+                 ALOGW("client target fence wait failed: %d", st);
+                 return false;
+@@ -647,31 +1675,69 @@ struct EinkEpdSink::Impl {
+             }
+         }
+ 
++        const long l0 = nowMs();
+         for (u32 y = 0; y < kHeight; y++) {
+-            const u8* src = vaddr + static_cast<size_t>(y) * stride * kPixelBytes;
++            const u32* src = reinterpret_cast<const u32*>(
++                    vaddr + static_cast<size_t>(y) * stride * kPixelBytes);
+             u8* out = dst + static_cast<size_t>(y) * kWidth;
+-            for (u32 x = 0; x < kWidth; x++) {
+-                const u8* p = src + static_cast<size_t>(x) * kPixelBytes;
+-                out[x] = static_cast<u8>((static_cast<u32>(p[0]) * 77u +
+-                                          static_cast<u32>(p[1]) * 151u +
+-                                          static_cast<u32>(p[2]) * 28u) >>
+-                                         8);
++            u32 x = 0;
++#if defined(__aarch64__)
++            // BT.601 luma on 16 pixels at a time: deinterleave RGBA, widen to
++            // u16, y = (77 R + 151 G + 28 B) >> 8 (max 65280, fits u16).
++            for (; x + 16 <= kWidth; x += 16) {
++                const uint8x16x4_t p =
++                        vld4q_u8(reinterpret_cast<const u8*>(src + x));
++                const uint16x8_t r0 = vmovl_u8(vget_low_u8(p.val[0]));
++                const uint16x8_t g0 = vmovl_u8(vget_low_u8(p.val[1]));
++                const uint16x8_t b0 = vmovl_u8(vget_low_u8(p.val[2]));
++                const uint16x8_t y0 = vshrq_n_u16(
++                        vmlaq_n_u16(vmlaq_n_u16(vmulq_n_u16(r0, 77), g0, 151), b0, 28), 8);
++                vst1_u8(out + x, vmovn_u16(y0));
++                const uint16x8_t r1 = vmovl_u8(vget_high_u8(p.val[0]));
++                const uint16x8_t g1 = vmovl_u8(vget_high_u8(p.val[1]));
++                const uint16x8_t b1 = vmovl_u8(vget_high_u8(p.val[2]));
++                const uint16x8_t y1 = vshrq_n_u16(
++                        vmlaq_n_u16(vmlaq_n_u16(vmulq_n_u16(r1, 77), g1, 151), b1, 28), 8);
++                vst1_u8(out + x + 8, vmovn_u16(y1));
++            }
++#endif
++            for (; x + 4 <= kWidth; x += 4) {
++                const u32 p0 = src[x], p1 = src[x + 1], p2 = src[x + 2], p3 = src[x + 3];
++                out[x] = static_cast<u8>(((p0 & 0xffu) * 77u + ((p0 >> 8) & 0xffu) * 151u +
++                                         ((p0 >> 16) & 0xffu) * 28u) >> 8);
++                out[x + 1] = static_cast<u8>(((p1 & 0xffu) * 77u + ((p1 >> 8) & 0xffu) * 151u +
++                                             ((p1 >> 16) & 0xffu) * 28u) >> 8);
++                out[x + 2] = static_cast<u8>(((p2 & 0xffu) * 77u + ((p2 >> 8) & 0xffu) * 151u +
++                                             ((p2 >> 16) & 0xffu) * 28u) >> 8);
++                out[x + 3] = static_cast<u8>(((p3 & 0xffu) * 77u + ((p3 >> 8) & 0xffu) * 151u +
++                                             ((p3 >> 16) & 0xffu) * 28u) >> 8);
++            }
++            for (; x < kWidth; x++) {
++                const u32 p = src[x];
++                out[x] = static_cast<u8>(((p & 0xffu) * 77u + ((p >> 8) & 0xffu) * 151u +
++                                         ((p >> 16) & 0xffu) * 28u) >> 8);
+             }
+         }
++        *lumaMs = nowMs() - l0;
+         buffer->unlock();
+         return true;
+     }
+ 
+     void captureLoop() {
++        pinToBigCluster("EinkEpdCap", 0);
+         for (;;) {
+             sp<GraphicBuffer> buffer;
+             base::unique_fd fence;
++            long submitMs = 0;
++            android::Rect damage;
+             {
+                 std::unique_lock<std::mutex> lock(mMutex);
+                 mCv.wait(lock, [&] { return mStop || mHavePendingCapture; });
+                 if (mStop && !mHavePendingCapture) break;
+                 buffer = std::move(mPendingBuffer);
+                 fence = std::move(mPendingFence);
++                submitMs = mPendingSubmitMs;
++                damage = mPendingDamage;
+                 mHavePendingCapture = false;
+             }
+ 
+@@ -691,14 +1757,22 @@ struct EinkEpdSink::Impl {
+                         }
+                     }
+                 }
+-                if (slot >= 0) mLuma[slot].state = LumaState::Writing;
++                if (slot >= 0) {
++                    // Changes tracked by the slot being reused must survive:
++                    // the next hash compares against the last processed frame.
++                    unionRect(&damage, mLuma[slot].damage);
++                    mLuma[slot].state = LumaState::Writing;
++                }
+             }
+ 
+             bool ok = false;
+             long capMs = 0;
++            long fenceMs = 0;
++            long lumaMs = 0;
+             if (slot >= 0) {
+                 const long capStart = nowMs();
+-                ok = captureToLuma(buffer, std::move(fence), mLuma[slot].data.get());
++                ok = captureToLuma(buffer, std::move(fence), mLuma[slot].data.get(), &fenceMs,
++                                   &lumaMs);
+                 capMs = nowMs() - capStart;
+             }
+ 
+@@ -709,89 +1783,733 @@ struct EinkEpdSink::Impl {
+                         mLuma[slot].state = LumaState::Ready;
+                         mLuma[slot].seq = ++mSeq;
+                         mLuma[slot].capMs = capMs;
++                        mLuma[slot].fenceMs = fenceMs;
++                        mLuma[slot].lumaMs = lumaMs;
++                        mLuma[slot].submitMs = submitMs;
++                        mLuma[slot].damage = damage;
+                     } else {
++                        // Keep the accumulated damage for the next writer.
+                         mLuma[slot].state = LumaState::Free;
++                        mLuma[slot].damage = damage;
+                     }
+                 }
+-                mCaptureBusy = false;
+             }
+             mCv.notify_all();
+             if (mStop) break;
+         }
+     }
+ 
+-    int findRects(const u8* luma, u8* grid, Rect* rects, int maxRects) {
+-        memset(grid, 0, static_cast<size_t>(kGridX) * kGridY);
+-        bool any = false;
+-        for (u32 ty = 0; ty < kGridY; ty++) {
+-            const u32 y0 = ty * kTile;
+-            const u32 y1 = std::min(y0 + kTile, kHeight);
+-            for (u32 tx = 0; tx < kGridX; tx++) {
+-                const u32 x0 = tx * kTile;
+-                const u32 x1 = std::min(x0 + kTile, kWidth);
+-                const u64 h = hashTileLuma(luma, x0, y0, x1, y1);
+-                if (mHashesValid && h != mTileHash[ty][tx]) {
+-                    grid[ty * kGridX + tx] = 1;
+-                    any = true;
+-                }
+-                mTileHash[ty][tx] = h;
++    // In-tree capture path matching ebc-bridge-fast: request the composed
++    // display through SurfaceFlinger's own screenshot API (CCW portrait
++    // 1404x1872 -> landscape 1872x1404 luma) and feed the same producer.
++    // This avoids forcing client composition for every UI frame; input wake
++    // fds and idle backoff keep capture cheap when the screen is static.
++    void screenshotLoop() {
++        pinToBigCluster("EinkEpdShot", 0);
++        sp<IBinder> displayToken;
++        while (!mStop) {
++            std::vector<PhysicalDisplayId> ids = SurfaceComposerClient::getPhysicalDisplayIds();
++            if (!ids.empty()) {
++                displayToken = SurfaceComposerClient::getPhysicalDisplayToken(ids.front());
++                if (displayToken != nullptr) break;
+             }
++            sleepMs(100);
+         }
+-        mHashesValid = true;
+-        if (!any) return 0;
+-        return mergeTiles(grid, kGridX, kGridY, rects, maxRects);
+-    }
+-
+-    void convertRect(const u8* luma, u8* stage, const Rect& r, int bw) {
+-        const bool useGamma = (mGamma != 100 || mContrast != 100);
+-        for (u32 y = r.top; y < r.top + r.h; y++) {
+-            const u8* src = luma + static_cast<size_t>(y) * kWidth + r.left;
+-            u32* dst = reinterpret_cast<u32*>(stage +
+-                                              (static_cast<size_t>(y) * kWidth + r.left) *
+-                                                      kPixelBytes);
+-            const u32 dy = y % 14u;
+-            u32 dx = r.left % 14u;
+-            if (bw == 0) {
+-                for (u32 i = 0; i < r.w; i++) {
+-                    u32 lum = src[i];
+-                    if (useGamma) lum = mGammaLut[lum];
+-                    dst[i] = 0xff000000u | (lum * 0x00010101u);
++        if (mStop) return;
++
++        gui::CaptureArgs captureArgs;
++        gui::DisplayCaptureArgs displayArgs;
++        displayArgs.captureArgs = captureArgs;
++        displayArgs.displayToken = displayToken;
++
++        // SF starts before boot_completed's input chmod and the touch/wacom
++        // remappers create their uinput nodes (/dev/input/event9/event10)
++        // later, so retry opening missing wake fds instead of settling into
++        // 2 s idle polling with no input wake source.
++        const char* wakePaths[] = {
++                "/dev/input/event9",  // touch-remap uinput touchscreen
++                "/dev/input/event10", // wacom-remap uinput pen
++                "/dev/input/event4",  // sf-keys
++                "/dev/input/event6",  // gpio-keys
++                "/dev/input/event2",  // raw wacom digitizer (may be grabbed)
++        };
++        constexpr int kWakeCount = sizeof(wakePaths) / sizeof(wakePaths[0]);
++        int wakeFds[kWakeCount];
++        for (int i = 0; i < kWakeCount; i++) wakeFds[i] = -1;
++        int nWake = 0;
++        auto tryOpenWakes = [&]() {
++            for (int i = 0; i < kWakeCount; i++) {
++                if (wakeFds[i] < 0) {
++                    int fd = open(wakePaths[i], O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++                    if (fd >= 0) {
++                        wakeFds[i] = fd;
++                        nWake++;
++                    }
+                 }
+-            } else if (bw == 1) {
+-                for (u32 i = 0; i < r.w; i++) {
+-                    u32 lum = src[i];
+-                    if (useGamma) lum = mGammaLut[lum];
+-                    const u32 d = kStockDither14[dy][dx];
+-                    dst[i] = sDither1White[d][lum] ? 0xffffffffu : 0xff000000u;
+-                    if (++dx == 14u) dx = 0;
++            }
++        };
++        tryOpenWakes();
++        const long wakeStartMs = nowMs();
++        long lastWakeRetryMs = wakeStartMs;
++
++        long lastInputMs = nowMs();
++        int idleStreak = 0;
++        u64 lastSeenPenSeq = mPenStrokeSeq.load(std::memory_order_acquire);
++        auto pollWake = [&](long delayMs) {
++            if (nWake > 0) {
++                struct pollfd pfds[kWakeCount];
++                int pfdMap[kWakeCount];
++                int np = 0;
++                for (int i = 0; i < kWakeCount; i++) {
++                    if (wakeFds[i] >= 0) {
++                        pfds[np].fd = wakeFds[i];
++                        pfds[np].events = POLLIN;
++                        pfds[np].revents = 0;
++                        pfdMap[np] = i;
++                        np++;
++                    }
++                }
++                int pr = poll(pfds, static_cast<nfds_t>(np), static_cast<int>(delayMs));
++                if (pr > 0) {
++                    char buf[256];
++                    bool gotInput = false;
++                    for (int i = 0; i < np; i++) {
++                        if (pfds[i].revents & POLLIN) {
++                            while (read(wakeFds[pfdMap[i]], buf, sizeof(buf)) > 0) {}
++                            gotInput = true;
++                        }
++                    }
++                    if (gotInput) {
++                        lastInputMs = nowMs();
++                        mLastInputMs.store(lastInputMs, std::memory_order_relaxed);
++                        idleStreak = 0;
++                    }
+                 }
+             } else {
+-                for (u32 i = 0; i < r.w; i++) {
+-                    u32 lum = src[i];
+-                    if (useGamma) lum = mGammaLut[lum];
+-                    const u32 d = kStockDither14[dy][dx];
+-                    const u32 g = sDither16Gray[d][lum];
+-                    dst[i] = 0xff000000u | (g * 0x00010101u);
+-                    if (++dx == 14u) dx = 0;
++                sleepMs(delayMs);
++                tryOpenWakes();
++            }
++        };
++        for (;;) {
++            {
++                std::lock_guard<std::mutex> lock(mMutex);
++                if (mStop) break;
++            }
++            if (!mDisplayOn.load(std::memory_order_relaxed)) {
++                {
++                    std::lock_guard<std::mutex> lock(mDamageMutex);
++                    mSfDamageRect = android::Rect{};
+                 }
++                sleepMs(20);
++                continue;
+             }
+-        }
+-    }
+-
+-    bool tryPushControl(u32 scheme) {
+-        std::lock_guard<std::mutex> lock(mMutex);
+-        if (mPendingJobValid) return false;
+-        Job job;
+-        job.kind = kJOBControl;
+-        job.nr = 1;
+-        job.rects[0] = {0, 0, kWidth, kHeight};
+-        job.wave[0] = kWaveGc16;
+-        job.umode[0] = kUpdateFull;
+-        job.flags[0] = kFlagDither;
+-        job.temp = kTempDefault;
+-        job.scheme = scheme;
+-        job.minIv = kControlMinIntervalMs;
+-        mPendingJob = job;
++            if (penHoldUi()) {
++                // Raw pen ink owns the panel while a stroke is active; avoid
++                // spending big-cluster time/bandwidth on captures the ioctl
++                // thread would discard anyway.
++                sleepMs(10);
++                continue;
++            }
++            const bool damageLuma =
++                    base::GetBoolProperty("debug.sf.eink_sink.damage_luma", true);
++            const long inputDelay = std::max<long>(
++                    0, base::GetIntProperty("debug.sf.eink_sink.input_delay_ms", 0));
++            const long activeDelay = std::max<long>(
++                    0, base::GetIntProperty("debug.sf.eink_sink.active_delay_ms", 0));
++            const u64 penSeqAtCapture = mPenStrokeSeq.load(std::memory_order_acquire);
++            const bool penResyncCapture = penSeqAtCapture != lastSeenPenSeq;
++            if (damageLuma && !penResyncCapture) {
++                bool pending;
++                {
++                    std::lock_guard<std::mutex> lock(mDamageMutex);
++                    pending = !mSfDamageRect.isEmpty();
++                }
++                bool haveLuma;
++                {
++                    std::lock_guard<std::mutex> lock(mMutex);
++                    haveLuma = mSeq > 0;
++                }
++                if (!pending && haveLuma) {
++                    // Nothing changed in the compositor: skip capture/luma
++                    // entirely. Drain input wakes, then sleep until the
++                    // compositor reports new damage (or a short timeout).
++                    pollWake(0);
++                    std::unique_lock<std::mutex> lock(mDamageMutex);
++                    mDamageCv.wait_for(lock, std::chrono::milliseconds(50), [&] {
++                        return mStop || !mSfDamageRect.isEmpty();
++                    });
++                    continue;
++                }
++            }
++            int slot = -1;
++            int srcIdx = -1;
++            {
++                std::lock_guard<std::mutex> lock(mMutex);
++                for (int i = 0; i < 3; i++) {
++                    if (mLuma[i].state == LumaState::Free) {
++                        slot = i;
++                        break;
++                    }
++                }
++                if (slot < 0) {
++                    for (int i = 0; i < 3; i++) {
++                        if (mLuma[i].state == LumaState::Ready) {
++                            if (slot < 0 || mLuma[i].seq < mLuma[slot].seq) slot = i;
++                        }
++                    }
++                }
++                if (slot >= 0) {
++                    // Newest other slot is the base for partial luma updates
++                    // (its pixels are copied before only the damage is
++                    // re-converted).
++                    for (int i = 0; i < 3; i++) {
++                        if (i == slot || mLuma[i].seq == 0) continue;
++                        if (srcIdx < 0 || mLuma[i].seq > mLuma[srcIdx].seq) srcIdx = i;
++                    }
++                    // Self-capture frames are full-screen; drop any older
++                    // Ready frame instead of letting the producer process
++                    // stale images behind a busy ioctl thread.
++                    for (int i = 0; i < 3; i++) {
++                        if (i != slot && mLuma[i].state == LumaState::Ready) {
++                            mLuma[i].state = LumaState::Free;
++                        }
++                    }
++                    mLuma[slot].state = LumaState::Writing;
++                }
++            }
++            if (slot < 0) {
++                sleepMs(5);
++                continue;
++            }
++
++            // Snapshot/clear the compositor damage hint before capture. New
++            // damage arriving during capture stays pending for the next frame
++            // and is also included in this conversion so nothing is missed.
++            android::Rect dpre;
++            {
++                std::lock_guard<std::mutex> lock(mDamageMutex);
++                dpre = mSfDamageRect;
++                mSfDamageRect = android::Rect{};
++            }
++
++            const long cap0 = nowMs();
++            sp<SinkCaptureListener> listener = sp<SinkCaptureListener>::make();
++            status_t st = ScreenshotClient::captureDisplay(displayArgs, listener);
++            gui::ScreenCaptureResults results;
++            bool ok = (st == NO_ERROR) && listener->waitFor(&results, 2000);
++            if (ok && results.fenceResult.ok()) {
++                if (results.fenceResult.value()->wait(2000) != NO_ERROR) ok = false;
++            } else if (ok) {
++                ok = false;
++            }
++            long capMs = nowMs() - cap0;
++            android::Rect dpost;
++            if (ok) {
++                std::lock_guard<std::mutex> lock(mDamageMutex);
++                if (damageLuma) {
++                    dpost = mSfDamageRect;  // keep pending for the next capture too
++                } else {
++                    mSfDamageRect = android::Rect{};
++                }
++            } else {
++                std::lock_guard<std::mutex> lock(mDamageMutex);
++                unionRect(&mSfDamageRect, dpre);
++            }
++            long lumaMs = 0;
++            bool convOk = false;
++            android::Rect lumaDamage(0, 0, static_cast<int32_t>(kWidth),
++                                     static_cast<int32_t>(kHeight));
++            if (ok && results.buffer != nullptr) {
++                const long l0 = nowMs();
++                const u32 bw = results.buffer->getWidth();
++                const u32 bh = results.buffer->getHeight();
++                const bool transpose = (bw == kHeight && bh == kWidth);
++                bool partial = false;
++                if (damageLuma && !penResyncCapture) {
++                    // Output damage is already in landscape framebuffer
++                    // coordinates (1872x1404).
++                    android::Rect dconv;
++                    unionRect(&dconv, dpre);
++                    unionRect(&dconv, dpost);
++                    const int32_t cl = std::max<int32_t>(0, dconv.left);
++                    const int32_t ct = std::max<int32_t>(0, dconv.top);
++                    const int32_t cr = std::min<int32_t>(kWidth, dconv.right);
++                    const int32_t cb = std::min<int32_t>(kHeight, dconv.bottom);
++                    if (cr > cl && cb > ct) {
++                        lumaDamage = android::Rect(cl, ct, cr, cb);
++                        const u64 area = static_cast<u64>(cr - cl) * (cb - ct);
++                        if (srcIdx >= 0 &&
++                            area < (static_cast<u64>(kWidth) * kHeight * 85u) / 100u) {
++                            partial = true;
++                        }
++                    }
++                }
++                if (partial) {
++                    memcpy(mLuma[slot].data.get(), mLuma[srcIdx].data.get(), kLumaBytes);
++                }
++                u32 rs = 0, re = bh, xs = 0, xe = bw;
++                if (partial) {
++                    if (!transpose) {
++                        rs = static_cast<u32>(lumaDamage.top);
++                        re = static_cast<u32>(lumaDamage.bottom);
++                        xs = static_cast<u32>(lumaDamage.left);
++                        xe = static_cast<u32>(lumaDamage.right);
++                    } else {
++                        rs = static_cast<u32>(lumaDamage.left);
++                        re = static_cast<u32>(lumaDamage.right);
++                        xs = bw - static_cast<u32>(lumaDamage.bottom);
++                        xe = bw - static_cast<u32>(lumaDamage.top);
++                    }
++                    rs = std::min(rs, bh);
++                    re = std::min(re, bh);
++                    xs = std::min(xs, bw);
++                    xe = std::min(xe, bw);
++                }
++                convOk = convertScreenshotToLuma(results.buffer, mLuma[slot].data.get(), rs,
++                                                 re, xs, xe);
++                if (!mDisplayOn.load(std::memory_order_relaxed)) convOk = false;
++                lumaMs = nowMs() - l0;
++            }
++            {
++                std::lock_guard<std::mutex> lock(mMutex);
++                if (convOk) {
++                    mLuma[slot].state = LumaState::Ready;
++                    mLuma[slot].seq = ++mSeq;
++                    mLuma[slot].capMs = capMs;
++                    mLuma[slot].fenceMs = 0;
++                    mLuma[slot].lumaMs = lumaMs;
++                    mLuma[slot].submitMs = cap0;
++                    mLuma[slot].damage = lumaDamage;
++                    if (penResyncCapture) lastSeenPenSeq = penSeqAtCapture;
++                } else {
++                    mLuma[slot].state = LumaState::Free;
++                }
++            }
++            mCv.notify_all();
++
++            if (!convOk) {
++                sleepMs(100);
++                continue;
++            }
++
++            const long now = nowMs();
++            if (nWake < kWakeCount && now - lastWakeRetryMs >= 250) {
++                lastWakeRetryMs = now;
++                tryOpenWakes();
++            }
++            const bool inputRecent = (now - lastInputMs) < 500;
++            const bool active = (now - mLastActivityMs.load(std::memory_order_relaxed)) < 300;
++            if (inputRecent || active) {
++                idleStreak = 0;
++            } else {
++                idleStreak++;
++            }
++            long delay;
++            if (inputRecent) {
++                delay = inputDelay;
++            } else if (active) {
++                delay = activeDelay;
++            } else if (idleStreak >= 15) {
++                delay = 2000;
++            } else if (idleStreak >= 8) {
++                delay = 200;
++            } else if (idleStreak >= 4) {
++                delay = 120;
++            } else {
++                delay = 40;
++            }
++            // While permissions/uinput nodes are still appearing after boot,
++            // do not block in a long idle poll; retry opening wakes promptly.
++            if (nWake < kWakeCount && now - wakeStartMs < 60000) {
++                delay = std::min<long>(delay, 200);
++            }
++            pollWake(delay);
++        }
++        for (int i = 0; i < nWake; i++) close(wakeFds[i]);
++    }
++
++    // Pen fast-ink: reads the remapped wacom uinput pen, renders every segment
++    // into the displayed-frame shadow and lets the ioctl thread coalesce and
++    // submit dirty rects ahead of normal frame jobs.
++    void loadPenCfg(bool* enabled, u32* flags, int* flip) {
++        *enabled = false;
++        *flags = kFlagHandwrite | kFlagDither;
++        *flip = 0;
++        char buf[64];
++        const long n = readFile("/data/misc/note3-eink/pen", buf, sizeof(buf));
++        if (n <= 0) return;
++        // Respect InkCenter's per-app fast-ink toggle (0 = off, 1 = on) while
++        // keeping the pen path completely independent of refresh speed mode.
++        if (buf[0] != '1') return;
++        if (base::GetBoolProperty("debug.sf.eink_pen.raw_disable", false)) return;
++        *enabled = true;
++        char* p = buf;
++        while (*p && *p != ' ' && *p != '\n' && *p != '\t') p++;
++        for (int tok = 0; tok < 2; tok++) {
++            while (*p == ' ' || *p == '\n' || *p == '\t' || *p == '\r') p++;
++            if (!*p) break;
++            char* start = p;
++            while (*p && *p != ' ' && *p != '\n' && *p != '\t' && *p != '\r') p++;
++            const char saved = *p;
++            *p = 0;
++            if (tok == 0) *flags = parseHex(start, *flags);
++            else if (tok == 1) *flip = static_cast<int>(parseNum(start, static_cast<u32>(*flip)));
++            *p = saved;
++        }
++    }
++
++    void pushPen(int x0, int y0, int x1, int y1, int radius, u32 color, u32 flags) {
++        int l = std::min(x0, x1) - radius - 2;
++        int t = std::min(y0, y1) - radius - 2;
++        int r = std::max(x0, x1) + radius + 3;
++        int b = std::max(y0, y1) + radius + 3;
++        if (l < 0) l = 0;
++        if (t < 0) t = 0;
++        if (r > static_cast<int>(kWidth)) r = static_cast<int>(kWidth);
++        if (b > static_cast<int>(kHeight)) b = static_cast<int>(kHeight);
++        if (r <= l || b <= t) return;
++        const Rect rect{static_cast<u32>(l), static_cast<u32>(t), static_cast<u32>(r - l),
++                        static_cast<u32>(b - t)};
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            if (mStop) return;
++            // Always render the segment into the shadow; never drop pen input
++            // while the ioctl thread is busy. Only the EPDC submission is
++            // coalesced through the dirty bounding box.
++            penDrawSeg(mPenBg, x0, y0, x1, y1, radius, color);
++            if (!mPenPending.valid) {
++                mPenPending.rect = rect;
++                mPenPending.flags = flags;
++                mPenPending.valid = true;
++            } else {
++                Rect& d = mPenPending.rect;
++                const u32 nl = std::min(d.left, rect.left);
++                const u32 nt = std::min(d.top, rect.top);
++                const u32 nr = std::max(d.left + d.w, rect.left + rect.w);
++                const u32 nb = std::max(d.top + d.h, rect.top + rect.h);
++                d = Rect{nl, nt, nr - nl, nb - nt};
++                mPenPending.flags = flags;
++            }
++            Rect grown = rect;
++            alignRect(&grown);
++            if (mPenGhostRect.w == 0 || mPenGhostRect.h == 0) {
++                mPenGhostRect = grown;
++            } else {
++                const u32 nl = std::min(mPenGhostRect.left, grown.left);
++                const u32 nt = std::min(mPenGhostRect.top, grown.top);
++                const u32 nr = std::max(mPenGhostRect.left + mPenGhostRect.w,
++                                        grown.left + grown.w);
++                const u32 nb = std::max(mPenGhostRect.top + mPenGhostRect.h,
++                                        grown.top + grown.h);
++                mPenGhostRect = Rect{nl, nt, nr - nl, nb - nt};
++            }
++        }
++        mCv.notify_all();
++    }
++
++    void penLoop() {
++        pinToBigCluster("EinkEpdPen", -4);
++        int fd = -1;
++        int curX = 0, curY = 0, curP = 0;
++        bool down = false, active = false;
++        bool curFresh = false;
++        int prevX = 0, prevY = 0;
++        int cfgFlip = 0;
++        u32 cfgFlags = kFlagHandwrite | kFlagDither;
++        bool cfgEnabled = false;
++        bool rubber = false;
++        char devPath[64] = {};
++        char activeProp[64] = {};
++
++        for (;;) {
++            {
++                std::lock_guard<std::mutex> lock(mMutex);
++                if (mStop) break;
++            }
++            // Re-read the override property so the device can be changed live.
++            char prop[64];
++            snprintf(prop, sizeof(prop), "%s",
++                     base::GetProperty("debug.sf.eink_pen.dev", "").c_str());
++            if (fd >= 0 && strcmp(prop, activeProp) != 0) {
++                close(fd);
++                fd = -1;
++                if (active) {
++                    active = false;
++                    endPenStroke();
++                }
++            }
++            if (fd < 0) {
++                char desired[64];
++                if (prop[0]) {
++                    snprintf(desired, sizeof(desired), "%s", prop);
++                } else if (!findInputEventByName("wacom_pen_rot", desired, sizeof(desired))) {
++                    sleepMs(300);
++                    continue;
++                }
++                snprintf(activeProp, sizeof(activeProp), "%s", prop);
++                snprintf(devPath, sizeof(devPath), "%s", desired);
++                fd = open(devPath, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++                if (fd < 0) {
++                    sleepMs(300);
++                    continue;
++                }
++                if (logEnabled()) ALOGI("pen: listening on %s", devPath);
++            }
++            struct pollfd pfd;
++            pfd.fd = fd;
++            pfd.events = POLLIN;
++            pfd.revents = 0;
++            const int pr = poll(&pfd, 1, 1000);
++            if (pr <= 0) {
++                if (pr < 0 && errno == EINTR) continue;
++                if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
++                    close(fd);
++                    fd = -1;
++                    if (active) {
++                        active = false;
++                        endPenStroke();
++                    }
++                }
++                continue;
++            }
++            struct input_event evs[32];
++            const ssize_t n = read(fd, evs, sizeof(evs));
++            if (n <= 0) {
++                if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
++                close(fd);
++                fd = -1;
++                if (active) {
++                    active = false;
++                    endPenStroke();
++                }
++                sleepMs(50);
++                continue;
++            }
++            if (n < static_cast<ssize_t>(sizeof(evs[0]))) continue;
++            mLastInputMs.store(nowMs(), std::memory_order_relaxed);
++            const bool portrait = base::GetBoolProperty("debug.sf.eink_pen.portrait", true);
++            const int cnt = static_cast<int>(n / sizeof(evs[0]));
++            for (int i = 0; i < cnt; i++) {
++                const u16 type = evs[i].type;
++                const u16 code = evs[i].code;
++                const int val = evs[i].value;
++                if (type == EV_ABS) {
++                    if (code == ABS_X) { curX = val; curFresh = true; }
++                    else if (code == ABS_Y) { curY = val; curFresh = true; }
++                    else if (code == ABS_PRESSURE) curP = val;
++                } else if (type == EV_KEY && code == BTN_TOOL_RUBBER) {
++                    rubber = val != 0;
++                } else if (type == EV_KEY && code == BTN_TOUCH) {
++                    const bool nd = val != 0;
++                    if (nd && !down) {
++                        loadPenCfg(&cfgEnabled, &cfgFlags, &cfgFlip);
++                        active = cfgEnabled;
++                        if (active) {
++                            beginPenStroke();
++                        }
++                        prevX = -1;
++                        prevY = -1;
++                    } else if (!nd && down) {
++                        curFresh = false;
++                        if (active) {
++                            active = false;
++                            endPenStroke();
++                        }
++                    }
++                    down = nd;
++                } else if (type == EV_SYN && code == SYN_REPORT && active) {
++                    if (prevX < 0 && !curFresh) continue;
++                    u32 px = 0, py = 0;
++                    if (portrait) {
++                        penMapPortrait(static_cast<u32>(curX), static_cast<u32>(curY), cfgFlip, &px,
++                                       &py);
++                    } else {
++                        penMapXy(static_cast<u32>(curX), static_cast<u32>(curY), cfgFlip, &px, &py);
++                    }
++                    const int ix = static_cast<int>(px);
++                    const int iy = static_cast<int>(py);
++                    // Default live overlay is a fixed radius 1 (3 px), tuned on
++                    // device as the right thinness. Override with
++                    // debug.sf.eink_pen.radius >= 0, or -1 for the pressure
++                    // mapping (0/1/2 at 1200/2600 thresholds).
++                    const int fixedRadius = base::GetIntProperty("debug.sf.eink_pen.radius", 1);
++                    int radius;
++                    if (rubber) {
++                        radius = base::GetIntProperty("debug.sf.eink_pen.rubber_radius", 6);
++                    } else if (fixedRadius >= 0) {
++                        radius = fixedRadius;
++                    } else {
++                        radius = curP > 2600 ? 2 : (curP > 1200 ? 1 : 0);
++                    }
++                    const u32 color = rubber ? 0xffffffffu : 0xff000000u;
++                    if (prevX < 0) {
++                        // First SYN after pen-down: draw the initial dot now so
++                        // a tap or the start of a stroke appears immediately.
++                        prevX = ix;
++                        prevY = iy;
++                        pushPen(ix, iy, ix, iy, radius, color, cfgFlags);
++                        continue;
++                    }
++                    if (ix != prevX || iy != prevY) {
++                        pushPen(prevX, prevY, ix, iy, radius, color, cfgFlags);
++                        prevX = ix;
++                        prevY = iy;
++                    }
++                }
++            }
++        }
++        if (fd >= 0) close(fd);
++    }
++
++    int findRects(const u8* luma, u8* grid, Rect* rects, int maxRects,
++                  const android::Rect& limit) {
++        memset(grid, 0, static_cast<size_t>(kGridX) * kGridY);
++        bool any = false;
++        for (u32 ty = 0; ty < kGridY; ty++) {
++            const u32 y0 = ty * kTile;
++            const u32 y1 = std::min(y0 + kTile, kHeight);
++            // Tiles outside the damage limit cannot have changed since they
++            // were last hashed; skipping them also keeps their hashes valid.
++            if (y0 >= static_cast<u32>(limit.bottom) || y1 <= static_cast<u32>(limit.top)) {
++                continue;
++            }
++            for (u32 tx = 0; tx < kGridX; tx++) {
++                const u32 x0 = tx * kTile;
++                const u32 x1 = std::min(x0 + kTile, kWidth);
++                if (x0 >= static_cast<u32>(limit.right) || x1 <= static_cast<u32>(limit.left)) {
++                    continue;
++                }
++                const u64 h = hashTileLuma(luma, x0, y0, x1, y1);
++                if (mHashesValid && h != mTileHash[ty][tx]) {
++                    grid[ty * kGridX + tx] = 1;
++                    any = true;
++                }
++                mTileHash[ty][tx] = h;
++            }
++        }
++        mHashesValid = true;
++        if (!any) return 0;
++        return mergeTiles(grid, kGridX, kGridY, rects, maxRects);
++    }
++
++    void convertRect(const u8* luma, u8* stage, const Rect& r, int bw) {
++        const bool useGamma = (mGamma != 100 || mContrast != 100);
++        for (u32 y = r.top; y < r.top + r.h; y++) {
++            const u8* src = luma + static_cast<size_t>(y) * kWidth + r.left;
++            u8* dstBytes = stage +
++                    (static_cast<size_t>(y) * kWidth + r.left) * kPixelBytes;
++            u32* dst = reinterpret_cast<u32*>(dstBytes);
++            const u32 dy = y % 14u;
++            u32 dx = r.left % 14u;
++            u32 i = 0;
++#if defined(__aarch64__)
++            // 16 pixels at a time: gamma LUT (scalar gather, L1-resident) then
++            // pure NEON threshold/quantize and interleaved RGBA store.
++            const uint8x16_t vFF = vdupq_n_u8(0xff);
++            const uint8x16_t vZero = vdupq_n_u8(0x00);
++            const uint8x16_t v128 = vdupq_n_u8(128);
++            const uint16x8_t v15 = vdupq_n_u16(15);
++            const uint16x8_t vOne = vdupq_n_u16(1);
++            alignas(16) u8 tmp[16];
++            for (; i + 16u <= r.w; i += 16u, dx = (dx + 16u) % 14u) {
++                uint8x16_t lumv;
++                if (useGamma) {
++                    for (u32 k = 0; k < 16u; k++) tmp[k] = mGammaLut[src[i + k]];
++                    lumv = vld1q_u8(tmp);
++                } else {
++                    lumv = vld1q_u8(src + i);
++                }
++                uint8x16x4_t out;
++                out.val[3] = vFF;
++                if (bw == 0) {
++                    out.val[0] = lumv;
++                    out.val[1] = lumv;
++                    out.val[2] = lumv;
++                } else if (bw == 1) {
++                    const uint8x16_t lo = vld1q_u8(&sDither1Lo[dy][dx][0]);
++                    const uint8x16_t hi = vld1q_u8(&sDither1Hi[dy][dx][0]);
++                    const uint8x16_t ge128 = vcgeq_u8(lumv, v128);
++                    const uint8x16_t thr = vbslq_u8(ge128, hi, lo);
++                    const uint8x16_t white = vcgeq_u8(lumv, thr);
++                    const uint8x16_t m = vbslq_u8(white, vFF, vZero);
++                    out.val[0] = m;
++                    out.val[1] = m;
++                    out.val[2] = m;
++                } else {
++                    const uint8x16_t thrv = vld1q_u8(&sDither16Thr[dy][dx][0]);
++                    const uint16x8_t l0 = vmovl_u8(vget_low_u8(lumv));
++                    const uint16x8_t l1 = vmovl_u8(vget_high_u8(lumv));
++                    const uint16x8_t t0 = vmovl_u8(vget_low_u8(thrv));
++                    const uint16x8_t t1 = vmovl_u8(vget_high_u8(thrv));
++                    uint16x8_t q0 = vshrq_n_u16(vmulq_n_u16(l0, 241), 12);
++                    uint16x8_t q1 = vshrq_n_u16(vmulq_n_u16(l1, 241), 12);
++                    const uint16x8_t rem0 = vsubq_u16(l0, vmulq_n_u16(q0, 17));
++                    const uint16x8_t rem1 = vsubq_u16(l1, vmulq_n_u16(q1, 17));
++                    const uint16x8_t c0 = vandq_u16(
++                            vandq_u16(vcgtq_u16(rem0, t0), vcltq_u16(q0, v15)), vOne);
++                    const uint16x8_t c1 = vandq_u16(
++                            vandq_u16(vcgtq_u16(rem1, t1), vcltq_u16(q1, v15)), vOne);
++                    q0 = vmulq_n_u16(vaddq_u16(q0, c0), 17);
++                    q1 = vmulq_n_u16(vaddq_u16(q1, c1), 17);
++                    const uint8x16_t g = vcombine_u8(vmovn_u16(q0), vmovn_u16(q1));
++                    out.val[0] = g;
++                    out.val[1] = g;
++                    out.val[2] = g;
++                }
++                vst4q_u8(dstBytes + static_cast<size_t>(i) * kPixelBytes, out);
++            }
++#endif
++            if (bw == 0) {
++                for (; i < r.w; i++) {
++                    u32 lum = src[i];
++                    if (useGamma) lum = mGammaLut[lum];
++                    dst[i] = 0xff000000u | (lum * 0x00010101u);
++                }
++            } else if (bw == 1) {
++                for (; i < r.w; i++) {
++                    u32 lum = src[i];
++                    if (useGamma) lum = mGammaLut[lum];
++                    const u32 d = kStockDither14[dy][dx];
++                    dst[i] = sDither1White[d][lum] ? 0xffffffffu : 0xff000000u;
++                    if (++dx == 14u) dx = 0;
++                }
++            } else {
++                for (; i < r.w; i++) {
++                    u32 lum = src[i];
++                    if (useGamma) lum = mGammaLut[lum];
++                    const u32 d = kStockDither14[dy][dx];
++                    const u32 g = sDither16Gray[d][lum];
++                    dst[i] = 0xff000000u | (g * 0x00010101u);
++                    if (++dx == 14u) dx = 0;
++                }
++            }
++        }
++    }
++
++    bool tryPushControl(u32 scheme, bool idleCleanup, const Rect* rects, int nr,
++                        bool regional) {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (mPendingJobValid) return false;
++        Job job;
++        job.kind = kJOBControl;
++        if (rects == nullptr || nr <= 0) {
++            job.nr = 1;
++            job.rects[0] = {0, 0, kWidth, kHeight};
++            regional = false;
++        } else {
++            job.nr = std::min(nr, kMaxRects);
++            for (int i = 0; i < job.nr; i++) job.rects[i] = rects[i];
++        }
++        for (int i = 0; i < job.nr; i++) {
++            job.wave[i] = kWaveGc16;
++            job.umode[i] = regional ? kUpdatePartial : kUpdateFull;
++            job.flags[i] = kFlagDither;
++        }
++        job.temp = kTempDefault;
++        job.scheme = scheme;
++        job.minIv = 0;
++        job.idleCleanup = idleCleanup;
++        mPendingJob = job;
+         mPendingStageIdx = -1;
+         mPendingJobValid = true;
+         mCv.notify_all();
+@@ -801,8 +2519,9 @@ struct EinkEpdSink::Impl {
+     bool logEnabled() const { return base::GetBoolProperty("debug.sf.eink_sink.log", false); }
+ 
+     void producerLoop() {
++        pinToBigCluster("EinkEpdProd", 0);
+         initTables();
+-        int mode = kModeBalanced;
++        int mode = kModeA2; // baked-in default: real A2, 1-bit dither, contrast 133
+         int lastMode = -1;
+         int lastDither = -1;
+         bool havePrev = false;
+@@ -810,14 +2529,85 @@ struct EinkEpdSink::Impl {
+         u64 dirtyUpdates = 0;
+         long lastCleanupMs = 0;
+         long lastChangeMs = 0;
++        u64 controlDoneSeen = mControlDone.load(std::memory_order_acquire);
++        bool controlPending = false;
++        bool cleanupWaiting = false;
++        u64 updatesAfterControl = 0;
++        long recentUpdates[8] = {};
++        int recentIdx = 0;
+         u8 grid[kGridY * kGridX];
++        u8 dirtyTiles[kGridY * kGridX] = {};
++        u8 afterTiles[kGridY * kGridX] = {};
++        u64 ghostPixels = 0;
++        u64 afterGhostPixels = 0;
++        int pageLimit = 0;
++        int lastPageLimit = -1;
++        int pageTurns = 0;
++        bool pagePending = false;
++        bool pageDue = false;
++        bool pageCleanupInflight = false;
++        bool motionDirty = false;
++        long motionLastMs = 0;
++        Rect motionRect{};
++        int lastLumaIdx = -1;
++        u64 lastLumaSeq = 0;
++        u64 resyncBuiltSeq = 0;
++        long pageQuietSince = 0;
++        long pageBurstStartMs = 0;
++        int pageBurstFrames = 0;
++        u64 pageSnapDirty = 0;
++        u64 pageSnapGhost = 0;
++        u8 pageSnapTiles[kGridY * kGridX] = {};
+         Rect rects[kMaxRects];
++        auto markTiles = [](u8* tiles, const Rect& r) {
++            if (r.w == 0 || r.h == 0) return;
++            const u32 tx0 = std::min<u32>(kGridX - 1u, r.left / kTile);
++            const u32 ty0 = std::min<u32>(kGridY - 1u, r.top / kTile);
++            const u32 tx1 = std::min<u32>(kGridX - 1u, (r.left + r.w - 1u) / kTile);
++            const u32 ty1 = std::min<u32>(kGridY - 1u, (r.top + r.h - 1u) / kTile);
++            for (u32 ty = ty0; ty <= ty1; ty++) {
++                for (u32 tx = tx0; tx <= tx1; tx++) tiles[ty * kGridX + tx] = 1;
++            }
++        };
+ 
+         for (;;) {
+             {
+                 std::lock_guard<std::mutex> lock(mMutex);
+                 if (mStop) break;
+             }
++            if (!mDisplayOn.load(std::memory_order_relaxed)) {
++                {
++                    std::lock_guard<std::mutex> lock(mMutex);
++                    for (int i = 0; i < 3; i++) {
++                        if (mLuma[i].state == LumaState::Ready) {
++                            mLuma[i].state = LumaState::Free;
++                            mLuma[i].damage.clear();
++                        }
++                    }
++                }
++                sleepMs(20);
++                continue;
++            }
++            if (mForceFullFrame.exchange(false, std::memory_order_relaxed)) {
++                havePrev = false;
++                mHashesValid = false;
++                dirtyUpdates = 0;
++                pagePending = false;
++                pageDue = false;
++                pageTurns = 0;
++                pageCleanupInflight = false;
++                motionDirty = false;
++                motionRect = Rect{};
++                lastLumaIdx = -1;
++                resyncBuiltSeq = 0;
++                mPenFullResyncNeeded.store(false, std::memory_order_release);
++            }
++            if (penHoldUi()) {
++                sleepMs(5);
++                continue;
++            }
++            const u64 penSeq = mPenStrokeSeq.load(std::memory_order_acquire);
++            const bool penResync = penSeq != mPenResyncDoneSeq.load(std::memory_order_acquire);
+ 
+             ModeCfg cfg;
+             std::string modePath;
+@@ -826,11 +2616,18 @@ struct EinkEpdSink::Impl {
+                 currentScheme = cfg.scheme;
+                 if (logEnabled()) ALOGI("scheme=%u", currentScheme);
+             }
+-            if (cfg.gamma != mGamma || cfg.contrast != mContrast) {
+-                buildGammaLut(cfg.gamma, cfg.contrast);
++            const int useGamma = cfg.gamma > 0 ? cfg.gamma : 100;
++            const int autoContrast = (mode == kModeA2 || mode == kModeDu)
++                    ? std::clamp(base::GetIntProperty("debug.sf.eink_sink.a2_contrast", 133), 50, 250)
++                    : (mode == kModeFast)
++                    ? std::clamp(base::GetIntProperty("debug.sf.eink_sink.fast_contrast", 100), 50, 250)
++                    : 100;
++            const int useContrast = cfg.contrast > 0 ? cfg.contrast : autoContrast;
++            if (useGamma != mGamma || useContrast != mContrast) {
++                buildGammaLut(useGamma, useContrast);
+                 havePrev = false;
+                 dirtyUpdates = 0;
+-                if (logEnabled()) ALOGI("gamma=%d contrast=%d", cfg.gamma, cfg.contrast);
++                if (logEnabled()) ALOGI("gamma=%d contrast=%d", useGamma, useContrast);
+             }
+             const int useDither = cfg.ditherOverride >= 0
+                     ? cfg.ditherOverride
+@@ -843,6 +2640,12 @@ struct EinkEpdSink::Impl {
+                     havePrev = false;
+                     dirtyUpdates = 0;
+                 }
++                if (mode != lastMode) {
++                    pagePending = false;
++                    pageDue = false;
++                    pageTurns = 0;
++                    pageCleanupInflight = false;
++                }
+                 if (logEnabled()) {
+                     ALOGI("mode=%s dither=%d", modeName(mode), useDither);
+                 }
+@@ -850,42 +2653,443 @@ struct EinkEpdSink::Impl {
+                 lastDither = useDither;
+             }
+ 
++            {
++                char pageBuf[32];
++                long pn = readConfig("page_refresh", pageBuf, sizeof(pageBuf), nullptr);
++                int limit = pn > 0 ? static_cast<int>(parseDec(pageBuf, 0)) : 0;
++                if (limit < 0) limit = 0;
++                if (limit > 100) limit = 100;
++                if (limit != lastPageLimit) {
++                    lastPageLimit = limit;
++                    pageLimit = limit;
++                    pagePending = false;
++                    pageDue = false;
++                    pageTurns = 0;
++                    pageCleanupInflight = false;
++                    if (logEnabled()) ALOGI("page_refresh=%d", pageLimit);
++                }
++            }
++
+             const long now = nowMs();
++            {
++                const u64 cd = mControlDone.load(std::memory_order_acquire);
++                if (cd != controlDoneSeen) {
++                    controlDoneSeen = cd;
++                    controlPending = false;
++                    if (mControlRan.load(std::memory_order_relaxed)) {
++                        // Cleanup cleared everything queued before it; keep
++                        // counting updates that were queued while it ran.
++                        dirtyUpdates = updatesAfterControl;
++                        lastCleanupMs = now;
++                        memcpy(dirtyTiles, afterTiles, sizeof(dirtyTiles));
++                        ghostPixels = afterGhostPixels;
++                        // A full-screen cleanup starts a fresh page cycle.
++                        pagePending = false;
++                        pageDue = false;
++                        pageTurns = 0;
++                        pageCleanupInflight = false;
++                    } else {
++                        // Cleanup deferred/dropped: keep its dirty regions.
++                        for (u32 i = 0; i < kGridY * kGridX; i++) {
++                            dirtyTiles[i] |= afterTiles[i];
++                        }
++                        ghostPixels += afterGhostPixels;
++                        if (pageCleanupInflight) {
++                            pageDue = true;
++                            pageCleanupInflight = false;
++                        }
++                    }
++                    memset(afterTiles, 0, sizeof(afterTiles));
++                    afterGhostPixels = 0;
++                    updatesAfterControl = 0;
++                }
++            }
+             std::string cmdPath;
+             char cmd[32];
+             long cn = readConfig("command", cmd, sizeof(cmd), &cmdPath);
+             if (cn > 0 && (cmd[0] == 'c' || cmd[0] == 'r')) {
+-                if (tryPushControl(cfg.scheme)) {
++                if (!controlPending && tryPushControl(cfg.scheme, false, nullptr, 0, false)) {
+                     writeSmall(cmdPath.c_str(), "done\n");
+-                    dirtyUpdates = 0;
+-                    lastCleanupMs = now;
++                    controlPending = true;
++                    updatesAfterControl = 0;
++                    memset(afterTiles, 0, sizeof(afterTiles));
++                    afterGhostPixels = 0;
++                    cleanupWaiting = false;
++                    pagePending = false;
++                    motionDirty = false;
++                    motionRect = Rect{};
++                    pageDue = false;
++                    pageTurns = 0;
++                    pageCleanupInflight = false;
+                     if (logEnabled()) ALOGI("cleanup command");
+                     continue;
+                 }
+             }
+-            if (dirtyUpdates > 0) {
++            const bool pageRefreshOn = pageLimit > 0 && mode != kModeQuality;
++            if (!pageRefreshOn) {
++                pagePending = false;
++                pageDue = false;
++                pageTurns = 0;
++                pageCleanupInflight = false;
++            } else if (pagePending && now - pageQuietSince >= kPageSettleMs) {
++                pagePending = false;
++                const bool valid = pageBurstFrames <= kPageMaxBurstFrames &&
++                        lastChangeMs - pageBurstStartMs <= kPageMaxBurstMs;
++                if (valid) {
++                    pageTurns++;
++                    if (pageTurns >= pageLimit) {
++                        pageDue = true;
++                        pageTurns = 0;
++                        if (logEnabled()) {
++                            ALOGI("page turn (refresh due, %d frames)", pageBurstFrames);
++                        }
++                    } else {
++                        // Forgive the page burst's ghost accounting; only the
++                        // configured page interval triggers a full refresh.
++                        dirtyUpdates = pageSnapDirty;
++                        ghostPixels = pageSnapGhost;
++                        memcpy(dirtyTiles, pageSnapTiles, sizeof(dirtyTiles));
++                        if (logEnabled()) {
++                            ALOGI("page turn %d/%d (%d frames)", pageTurns, pageLimit,
++                                  pageBurstFrames);
++                        }
++                    }
++                } else if (logEnabled()) {
++                    ALOGI("page candidate ignored (%d frames, %ld ms)", pageBurstFrames,
++                          lastChangeMs - pageBurstStartMs);
++                }
++            }
++            if ((dirtyUpdates > 0 || (pageRefreshOn && pageDue)) && !controlPending) {
++                const long lastIn = mLastInputMs.load(std::memory_order_relaxed);
++                const bool inputQuiet =
++                        lastIn == 0 || now - lastIn >= kCleanupInputQuietMs;
++                const long lastPenAt = mPenUpMs.load(std::memory_order_relaxed);
++                const long penQuietMs = std::max<long>(
++                        0, base::GetIntProperty("debug.sf.eink_sink.cleanup_pen_quiet_ms",
++                                                static_cast<int>(kCleanupPenQuietMs)));
++                const bool penQuiet =
++                        lastPenAt == 0 || now - lastPenAt >= penQuietMs;
+                 const long quiet = mode == kModeFast ? kCleanupFastQuietMs
+-                        : mode == kModeA2               ? kCleanupA2QuietMs
+-                                                        : kCleanupBalancedQuietMs;
++                        : mode == kModeA2
++                        ? base::GetIntProperty("debug.sf.eink_sink.a2_cleanup_ms",
++                                               static_cast<int>(kCleanupA2QuietMs))
++                        : kCleanupBalancedQuietMs;
+                 const u64 forceLimit = mode == kModeBalanced ? kCleanupForceBalanced
+                         : mode == kModeFast                  ? kCleanupForceFast
++                        : mode == kModeA2                    ? kCleanupForceA2
+                                                              : UINT32_MAX;
+-                const bool force = dirtyUpdates >= forceLimit;
+-                if ((now - lastChangeMs >= quiet && now - lastCleanupMs >= kCleanupMinIntervalMs) ||
+-                    (force && now - lastCleanupMs >= kCleanupMinIntervalMs)) {
+-                    if (tryPushControl(cfg.scheme)) {
+-                        dirtyUpdates = 0;
+-                        lastCleanupMs = now;
++                const bool force =
++                        dirtyUpdates >= forceLimit && now - lastChangeMs >= 1000;
++                int recent = 0;
++                for (int i = 0; i < 8; i++) {
++                    if (recentUpdates[i] != 0 &&
++                        now - recentUpdates[i] < kCleanupSparseWindowMs) {
++                        recent++;
++                    }
++                }
++                const bool sparse = recent <= kCleanupSparseMaxUpdates;
++                const long sparseMax = base::GetIntProperty(
++                        "debug.sf.eink_sink.cleanup_sparse_ms",
++                        static_cast<int>(kCleanupSparseMaxMs));
++                const long energyPm = base::GetIntProperty(
++                        "debug.sf.eink_sink.cleanup_energy_pm", 3000);
++                const u64 energyLimit = energyPm > 0
++                        ? (static_cast<u64>(kWidth) * kHeight * static_cast<u64>(energyPm)) /
++                                  1000u
++                        : 0;
++                const bool afterTick = now - lastChangeMs >= 130;
++                const bool sparseDue = sparseMax > 0 && sparse && afterTick &&
++                        now - lastCleanupMs >= sparseMax;
++                const bool energyDue = sparse && afterTick && energyLimit > 0 &&
++                        ghostPixels >= energyLimit &&
++                        now - lastCleanupMs >= kCleanupMinIntervalMs;
++                const bool quietDue = now - lastChangeMs >= quiet &&
++                        now - lastCleanupMs >= kCleanupMinIntervalMs;
++                const bool forceDue = force && now - lastCleanupMs >= kCleanupMinIntervalMs;
++                const bool pageDueNow = pageRefreshOn && pageDue;
++                // While a page cycle is in progress, small UI/footer updates
++                // must not trigger a quiet/sparse cleanup before the page
++                // interval; oversized non-page activity still uses energy.
++                const bool pageCycleActive =
++                        pageRefreshOn && (pageTurns > 0 || pagePending);
++                const bool quietOk = quietDue && !pageCycleActive;
++                const bool sparseOk = sparseDue && !pageCycleActive;
++                if (inputQuiet && penQuiet && !penHoldUi() &&
++                    (quietOk || forceDue || sparseOk || energyDue || pageDueNow)) {
++                    const bool queueIdle = queueDepth() == 0 && afterTick;
++                    if (!queueIdle) {
++                        cleanupWaiting = true;
++                    } else {
++                        Rect crects[1] = {{0, 0, kWidth, kHeight}};
++                        bool regional = false;
++                        // Full-screen GC16 by default: a regional cleanup only
++                        // clears the dirty bbox, leaving older ghosting outside
++                        // it. Regional refresh is opt-in via the property.
++                        if (!forceDue && !pageDueNow &&
++                            base::GetBoolProperty("debug.sf.eink_sink.cleanup_regional",
++                                                  false)) {
++                            u32 tx0 = kGridX, ty0 = kGridY, tx1 = 0, ty1 = 0;
++                            bool any = false;
++                            for (u32 ty = 0; ty < kGridY; ty++) {
++                                for (u32 tx = 0; tx < kGridX; tx++) {
++                                    if (!dirtyTiles[ty * kGridX + tx]) continue;
++                                    any = true;
++                                    tx0 = std::min(tx0, tx);
++                                    ty0 = std::min(ty0, ty);
++                                    tx1 = std::max(tx1, tx);
++                                    ty1 = std::max(ty1, ty);
++                                }
++                            }
++                            if (any) {
++                                const u32 l = tx0 * kTile, t = ty0 * kTile;
++                                const u32 r = std::min<u32>(kWidth, (tx1 + 1u) * kTile);
++                                const u32 b = std::min<u32>(kHeight, (ty1 + 1u) * kTile);
++                                Rect rr{l, t, r - l, b - t};
++                                alignRect(&rr);
++                                const u64 area = static_cast<u64>(rr.w) * rr.h;
++                                if (area <= (static_cast<u64>(kWidth) * kHeight) / 2u) {
++                                    crects[0] = rr;
++                                    regional = true;
++                                }
++                            }
++                        }
++                        if (tryPushControl(cfg.scheme, true, crects, 1, regional)) {
++                            controlPending = true;
++                            cleanupWaiting = false;
++                            updatesAfterControl = 0;
++                            memset(afterTiles, 0, sizeof(afterTiles));
++                            afterGhostPixels = 0;
++                            pagePending = false;
++                            pageCleanupInflight = pageDueNow;
++                            if (pageDueNow) {
++                                pageDue = false;
++                                pageTurns = 0;
++                            }
++                            if (logEnabled()) {
++                                const char* kind = pageDueNow ? "page"
++                                        : forceDue ? "forced"
++                                        : quietOk  ? "quiet"
++                                        : energyDue ? "energy"
++                                                   : "sparse";
++                                ALOGI("cleanup (%s %s)", kind,
++                                      regional ? "regional" : "full");
++                            }
++                            continue;
++                        }
++                        cleanupWaiting = true;
++                    }
++                } else {
++                    cleanupWaiting = false;
++                }
++            } else {
++                cleanupWaiting = false;
++            }
++
++            // Dedicated pen path: if the app/static screen supplied no new
++            // luma after pen-up, do not leave raw ink stuck in the EPDC shadow
++            // waiting for some future unrelated frame. Once penHoldUi() has
++            // elapsed (resume delay), restore the clean shadow (mPenCleanBg)
++            // over the raw-ink ghost rect and submit one partial DU resync.
++            // The one-resync-per-stroke guard in the predicate still applies.
++            if (penResync && penSeq != resyncBuiltSeq && !controlPending) {
++                bool queueClean = false;
++                {
++                    std::lock_guard<std::mutex> lock(mMutex);
++                    if (!mPendingJobValid) {
++                        bool haveReady = false;
++                        bool captureBusy = false;
++                        for (int i = 0; i < 3; i++) {
++                            if (mLuma[i].state == LumaState::Ready) haveReady = true;
++                            if (mLuma[i].state == LumaState::Writing) captureBusy = true;
++                        }
++                        queueClean = !haveReady && !captureBusy;
++                    }
++                }
++                if (queueClean) {
++                    Rect ghostSnap;
++                    {
++                        std::lock_guard<std::mutex> lock(mMutex);
++                        ghostSnap = mPenGhostRect;
++                    }
++                    Rect cleanRect = ghostSnap;
++                    if (cleanRect.w > 0 && cleanRect.h > 0) {
++                        const int l = std::max(0, static_cast<int>(cleanRect.left) - 8);
++                        const int t = std::max(0, static_cast<int>(cleanRect.top) - 8);
++                        const int r = std::min(static_cast<int>(kWidth),
++                                               static_cast<int>(cleanRect.left + cleanRect.w) + 8);
++                        const int b = std::min(static_cast<int>(kHeight),
++                                               static_cast<int>(cleanRect.top + cleanRect.h) + 8);
++                        cleanRect = Rect{static_cast<u32>(l), static_cast<u32>(t),
++                                         static_cast<u32>(r - l), static_cast<u32>(b - t)};
++                        alignRect(&cleanRect);
++                    }
++                    if (cleanRect.w > 0 && cleanRect.h > 0) {
++                        Job cj;
++                        cj.kind = kJOBFrame;
++                        cj.nr = 1;
++                        cj.rects[0] = cleanRect;
++                        cj.wave[0] = static_cast<u32>(std::max(
++                                1, base::GetIntProperty("debug.sf.eink_pen.resync_wave",
++                                                        static_cast<int>(kWaveDu))));
++                        cj.umode[0] = kUpdatePartial;
++                        cj.flags[0] = kFlagDither;
++                        cj.temp = cfg.tempOverride;
++                        cj.scheme = cfg.scheme;
++                        cj.minIv = 0;
++                        cj.penResync = true;
++                        cj.penSeq = penSeq;
++                        cj.penGhost = ghostSnap;
++                        cj.cleanShadow = true;
++                        const long cnow = nowMs();
++                        cj.submitMs = cnow;
++                        cj.prodDoneMs = cnow;
++                        bool queued = false;
++                        bool fullNeeded = false;
++                        {
++                            std::lock_guard<std::mutex> lock(mMutex);
++                            if (!mPendingJobValid && penSeq != resyncBuiltSeq) {
++                                fullNeeded = mPenFullResyncNeeded.exchange(
++                                        false, std::memory_order_acq_rel);
++                                mPendingJob = cj;
++                                mPendingStageIdx = -1;
++                                mPendingJobValid = true;
++                                resyncBuiltSeq = penSeq;
++                                queued = true;
++                            }
++                        }
++                        if (queued) {
++                            if (fullNeeded) {
++                                // A frame was dropped for pen, so the clean
++                                // shadow may be stale: clear raw ink now and
++                                // force the next luma to rebuild a full baseline.
++                                havePrev = false;
++                                mHashesValid = false;
++                            }
++                            lastChangeMs = cnow;
++                            mLastActivityMs.store(lastChangeMs, std::memory_order_relaxed);
++                            recentUpdates[recentIdx] = lastChangeMs;
++                            recentIdx = (recentIdx + 1) & 7;
++                            dirtyUpdates++;
++                            u8* tiles = controlPending ? afterTiles : dirtyTiles;
++                            u64* energy = controlPending ? &afterGhostPixels : &ghostPixels;
++                            if (ghostSnap.w > 0 && ghostSnap.h > 0) {
++                                markTiles(tiles, ghostSnap);
++                                *energy += static_cast<u64>(ghostSnap.w) * ghostSnap.h;
++                            }
++                            if (controlPending) updatesAfterControl++;
++                            mCv.notify_all();
++                            continue;
++                        }
++                    }
++                }
++            }
++
++            const long settleMs = std::max<long>(
++                    0, base::GetIntProperty("debug.sf.eink_sink.motion_settle_ms", 0));
++            const u64 settleMinArea = static_cast<u64>(std::max<long>(
++                    0, base::GetIntProperty("debug.sf.eink_sink.motion_settle_min_area", 32768)));
++            if (settleMs > 0 && motionDirty && !controlPending && !penHoldUi() &&
++                lastLumaIdx >= 0) {
++                const long nowS = nowMs();
++                const long lastInS = mLastInputMs.load(std::memory_order_relaxed);
++                const long lastPenS = mPenUpMs.load(std::memory_order_relaxed);
++                if (nowS - motionLastMs >= settleMs &&
++                    (lastInS == 0 || nowS - lastInS >= settleMs) &&
++                    (lastPenS == 0 || nowS - lastPenS >= settleMs)) {
++                    const u64 mArea = static_cast<u64>(motionRect.w) * motionRect.h;
++                    if (settleMinArea > 0 && mArea < settleMinArea) {
++                        motionDirty = false;
++                        motionRect = Rect{};
++                        continue;
++                    }
++                    int sIdx = -1;
++                    bool lumaOk = false;
++                    bool lumaStale = false;
++                    {
++                        std::lock_guard<std::mutex> lock(mMutex);
++                        if (mLuma[lastLumaIdx].seq != lastLumaSeq) {
++                            lumaStale = true;
++                        } else if (!mPendingJobValid &&
++                                   mLuma[lastLumaIdx].state == LumaState::Free) {
++                            for (int i = 0; i < 2; i++) {
++                                if (mStage[i].state == StageState::Free) {
++                                    sIdx = i;
++                                    mStage[i].state = StageState::Writing;
++                                    break;
++                                }
++                            }
++                            if (sIdx >= 0) {
++                                mLuma[lastLumaIdx].state = LumaState::Processing;
++                                lumaOk = true;
++                            }
++                        }
++                    }
++                    if (lumaOk && sIdx >= 0) {
++                        Rect sr = motionRect;
++                        if (sr.w == 0 || sr.h == 0) sr = Rect{0, 0, kWidth, kHeight};
++                        alignRect(&sr);
++                        const int sDither = base::GetIntProperty(
++                                "debug.sf.eink_sink.motion_settle_dither", 2);
++                        const u32 sWave = static_cast<u32>(std::max(
++                                1, base::GetIntProperty("debug.sf.eink_sink.motion_settle_wave",
++                                                        static_cast<int>(kWaveGld16))));
++                        const long c0 = nowMs();
++                        const int savedGamma = mGamma;
++                        const int savedContrast = mContrast;
++                        if (base::GetBoolProperty("debug.sf.eink_sink.motion_settle_neutral",
++                                                  true)) {
++                            mGamma = 100;
++                            mContrast = 100;
++                        }
++                        convertRect(mLuma[lastLumaIdx].data.get(), mStage[sIdx].data.get(), sr,
++                                    sDither);
++                        mGamma = savedGamma;
++                        mContrast = savedContrast;
++                        Job sjob;
++                        sjob.kind = kJOBFrame;
++                        sjob.nr = 1;
++                        sjob.rects[0] = sr;
++                        sjob.wave[0] = sWave;
++                        sjob.umode[0] = kUpdatePartial;
++                        sjob.flags[0] = kFlagDither;
++                        sjob.temp = cfg.tempOverride;
++                        sjob.scheme = cfg.scheme;
++                        sjob.copyFull = false;
++                        sjob.prodMs = nowMs() - c0;
++                        sjob.prodDoneMs = nowMs();
++                        sjob.submitMs = c0;
++                        {
++                            std::lock_guard<std::mutex> lock(mMutex);
++                            mLuma[lastLumaIdx].state = LumaState::Free;
++                            if (!mPendingJobValid && !penHoldUi()) {
++                                mPendingJob = sjob;
++                                mPendingStageIdx = sIdx;
++                                mPendingJobValid = true;
++                                mStage[sIdx].state = StageState::Pending;
++                            } else {
++                                mStage[sIdx].state = StageState::Free;
++                            }
++                        }
++                        mCv.notify_all();
++                        motionDirty = false;
++                        motionRect = Rect{};
+                         if (logEnabled()) {
+-                            ALOGI("cleanup (%s)", force ? "forced full" : "quiet full");
++                            ALOGI("motion settle [%u,%u %ux%u] w=%u d=%d",
++                                  sr.left, sr.top, sr.w, sr.h, sWave, sDither);
+                         }
+                         continue;
++                    } else if (lumaStale) {
++                        motionDirty = false;
++                        motionRect = Rect{};
+                     }
+                 }
+             }
+ 
+             int lumaIdx = -1;
+             int stageIdx = -1;
++            Rect carryRects[kMaxRects];
++            int carryNr = 0;
++            bool carry = false;
+             {
+                 std::unique_lock<std::mutex> lock(mMutex);
+                 auto findReadyLuma = [&]() -> int {
+@@ -906,16 +3110,59 @@ struct EinkEpdSink::Impl {
+                 };
+                 auto pred = [&] {
+                     if (mStop) return true;
+-                    if (mPendingJobValid) return false;
+-                    if (findReadyLuma() < 0) return false;
++                    if (mControlDone.load(std::memory_order_acquire) != controlDoneSeen) return true;
++                    if (penHoldUi()) return false;
++                    if (penResync && penSeq == resyncBuiltSeq &&
++                        !mPenFullResyncNeeded.load(std::memory_order_acquire)) {
++                        // One pen-exit resync job per stroke: while the first
++                        // is pending/in-flight (mPenResyncDoneSeq advances only
++                        // after commit) do not queue duplicates from newer luma.
++                        // If a job was dropped for pen, mPenFullResyncNeeded is
++                        // set and we allow rebuilding a full resync.
++                        return false;
++                    }
++                    if (mPendingJobValid) {
++                        // A queued partial frame may be replaced by a fresher
++                        // capture (its rects are carried over so no change is
++                        // lost); a cleanup or full/GC16 job must run first.
++                        const bool repl = mPendingJob.kind == kJOBFrame &&
++                                !mPendingJob.copyFull &&
++                                !mPendingJob.penResync &&
++                                mPendingJob.umode[0] == kUpdatePartial;
++                        if (!repl) return false;
++                    }
++                    const int ready = findReadyLuma();
++                    if (ready < 0) return false;
++                    // After a raw pen stroke, optionally prefer luma submitted
++                    // after pen-up. When wait_app_frame is off (the default for
++                    // the dedicated self-capture-off pen path), accept the newest
++                    // ready luma after resume_ms so static apps (Settings/launcher)
++                    // still resync and clear the raw preview immediately.
++                    const long penUpSnapshot = mPenUpMs.load(std::memory_order_relaxed);
++                    if (penResync && mLuma[ready].submitMs < penUpSnapshot &&
++                        base::GetBoolProperty("debug.sf.eink_pen.wait_app_frame", false)) {
++                        const long maxWait = std::max<long>(
++                                0, base::GetIntProperty("debug.sf.eink_pen.app_frame_max_ms",
++                                                        static_cast<int>(kPenAppFrameMaxMs)));
++                        if (nowMs() - penUpSnapshot < maxWait) return false;
++                    }
+                     return findFreeStage() >= 0;
+                 };
+-                mCv.wait_for(lock, std::chrono::milliseconds(200), pred);
++                const long waitMs = (cleanupWaiting || (settleMs > 0 && motionDirty)) ? 25 : 200;
++                mCv.wait_for(lock, std::chrono::milliseconds(waitMs), pred);
+                 if (mStop) break;
+                 if (!pred()) continue;
+                 lumaIdx = findReadyLuma();
+                 stageIdx = findFreeStage();
+                 if (lumaIdx < 0 || stageIdx < 0) continue;
++                if (mPendingJobValid && mPendingJob.kind == kJOBFrame &&
++                    !mPendingJob.copyFull && mPendingJob.umode[0] == kUpdatePartial) {
++                    carry = true;
++                    carryNr = mPendingJob.nr;
++                    for (int i = 0; i < carryNr && i < kMaxRects; i++) {
++                        carryRects[i] = mPendingJob.rects[i];
++                    }
++                }
+                 mLuma[lumaIdx].state = LumaState::Processing;
+                 mStage[stageIdx].state = StageState::Writing;
+             }
+@@ -926,17 +3173,49 @@ struct EinkEpdSink::Impl {
+             Job job;
+             job.kind = kJOBFrame;
+             job.capMs = mLuma[lumaIdx].capMs;
++            job.fenceMs = mLuma[lumaIdx].fenceMs;
++            job.lumaMs = mLuma[lumaIdx].lumaMs;
++            job.submitMs = mLuma[lumaIdx].submitMs;
+             bool didUpdate = false;
++            job.penResync = penResync;
++            job.penSeq = penSeq;
++            bool resyncForceFull = false;
++            if (penResync) {
++                // Consume once here: any frame dropped for pen invalidated the
++                // hash/apply equivalence, so this resync (penResync branch) or
++                // the full baseline below must rebuild every buffer/hash.
++                resyncForceFull = mPenFullResyncNeeded.exchange(
++                        false, std::memory_order_acq_rel);
++                resyncBuiltSeq = penSeq;
++            }
+ 
+             if (!havePrev) {
++                // First frame / wake already have mHashesValid=false and get a
++                // clean full GC16 baseline; subsequent mode/contrast changes
++                // keep valid hashes and can use the fast A2 baseline below.
++                const bool hadHashes = mHashesValid;
+                 Rect full{0, 0, kWidth, kHeight};
+                 convertRect(luma, stage, full, useDither);
+-                findRects(luma, grid, rects, 1);
++                findRects(luma, grid, rects, 1,
++                          android::Rect(0, 0, static_cast<int32_t>(kWidth),
++                                        static_cast<int32_t>(kHeight)));
+                 job.nr = 1;
+                 job.rects[0] = full;
+                 // Establish a clean baseline; fast partial updates follow.
+-                job.wave[0] = cfg.waveOverride >= 0 ? static_cast<u32>(cfg.waveOverride) : kWaveGc16;
+-                job.umode[0] = cfg.waveOverride >= 0 ? kUpdatePartial : kUpdateFull;
++                // In a2 mode use the normal fast A2 waveform (wave 4, partial
++                // full-rect) instead of a blocking full-screen GC16, so a
++                // mode/contrast change cannot stall raw pen updates for ~1s.
++                if (cfg.waveOverride >= 0) {
++                    job.wave[0] = static_cast<u32>(cfg.waveOverride);
++                    job.umode[0] = kUpdatePartial;
++                } else if (mode == kModeA2 && hadHashes &&
++                           base::GetBoolProperty("debug.sf.eink_pen.a2_fast_baseline", true)) {
++                    job.wave[0] = kWaveAnim;
++                    job.umode[0] = kUpdatePartial;
++                } else {
++                    job.wave[0] = kWaveGc16;
++                    job.umode[0] = kUpdateFull;
++                }
+                 job.flags[0] = cfg.flagsOverride ? cfg.flagsOverride : kFlagDither;
+                 job.temp = cfg.tempOverride;
+                 job.scheme = cfg.scheme;
+@@ -944,22 +3223,159 @@ struct EinkEpdSink::Impl {
+                 job.copyFull = true;
+                 havePrev = true;
+                 didUpdate = true;
++            } else if (penResync) {
++                // A raw pen stroke just ended. Prefer a partial resync covering
++                // the union of raw pen ink (mPenGhostRect) and any app-side
++                // diffs so lifting the pen does not stall the EPDC with a full
++                // 1872x1404 update. Fall back to a full frame when ghost state
++                // is missing, oversized, or hashes are invalid.
++                Rect ghostSnap{};
++                {
++                    std::lock_guard<std::mutex> lock(mMutex);
++                    ghostSnap = mPenGhostRect;
++                }
++                // Any frame dropped for pen invalidated the hash/apply
++                // equivalence; consume that here and force a full-frame resync
++                // (repairs mPenBg/mPenCleanBg everywhere, not just one rect).
++                const bool forceFullResync = resyncForceFull;
++                const bool allowPartial = !forceFullResync &&
++                        base::GetBoolProperty("debug.sf.eink_pen.partial_resync", true);
++                Rect padded = ghostSnap;
++                if (padded.w > 0 && padded.h > 0) {
++                    const int l = std::max(0, static_cast<int>(padded.left) - 8);
++                    const int t = std::max(0, static_cast<int>(padded.top) - 8);
++                    const int r = std::min(static_cast<int>(kWidth),
++                                           static_cast<int>(padded.left + padded.w) + 8);
++                    const int b = std::min(static_cast<int>(kHeight),
++                                           static_cast<int>(padded.top + padded.h) + 8);
++                    padded = Rect{static_cast<u32>(l), static_cast<u32>(t),
++                                  static_cast<u32>(r - l), static_cast<u32>(b - t)};
++                    alignRect(&padded);
++                }
++                const u64 ghostArea = static_cast<u64>(padded.w) * padded.h;
++                bool usePartial = allowPartial && mHashesValid &&
++                        padded.w > 0 && padded.h > 0 && ghostArea <= (kLumaBytes / 2);
++                Rect resyncRect{0, 0, kWidth, kHeight};
++                if (usePartial) {
++                    int nr = findRects(luma, grid, rects, 1,
++                                       android::Rect(0, 0, static_cast<int32_t>(kWidth),
++                                                     static_cast<int32_t>(kHeight)));
++                    resyncRect = padded;
++                    if (nr > 0) {
++                        const u32 nl = std::min(resyncRect.left, rects[0].left);
++                        const u32 nt = std::min(resyncRect.top, rects[0].top);
++                        const u32 rt = std::max(resyncRect.left + resyncRect.w,
++                                                rects[0].left + rects[0].w);
++                        const u32 bt = std::max(resyncRect.top + resyncRect.h,
++                                                rects[0].top + rects[0].h);
++                        resyncRect = Rect{nl, nt, rt - nl, bt - nt};
++                    }
++                    alignRect(&resyncRect);
++                    const u64 resyncArea = static_cast<u64>(resyncRect.w) * resyncRect.h;
++                    if (resyncArea > (kLumaBytes * 3) / 4) {
++                        usePartial = false;
++                        resyncRect = Rect{0, 0, kWidth, kHeight};
++                    }
++                }
++                if (usePartial) {
++                    convertRect(luma, stage, resyncRect, useDither);
++                    job.copyFull = false;
++                } else {
++                    convertRect(luma, stage, resyncRect, useDither);
++                    mHashesValid = false;
++                    findRects(luma, grid, rects, 1,
++                              android::Rect(0, 0, static_cast<int32_t>(kWidth),
++                                            static_cast<int32_t>(kHeight)));
++                    job.copyFull = true;
++                }
++                job.nr = 1;
++                job.rects[0] = resyncRect;
++                job.temp = cfg.tempOverride;
++                job.scheme = cfg.scheme;
++                job.minIv = 0;
++                job.penGhost = ghostSnap;
++                if (cfg.waveOverride >= 0) {
++                    job.wave[0] = static_cast<u32>(cfg.waveOverride);
++                    job.flags[0] = kFlagDither;
++                } else if (mode == kModeFast) {
++                    job.wave[0] = kWaveGl16;
++                    job.flags[0] = kFlagDither;
++                } else if (mode == kModeRegal) {
++                    job.wave[0] = kWaveGld16;
++                    job.flags[0] = kFlagDither;
++                } else if (mode == kModeDu) {
++                    job.wave[0] = kWaveDu;
++                    job.flags[0] = kFlagDither;
++                } else if (mode == kModeXmode) {
++                    job.wave[0] = kWaveXmode;
++                    job.flags[0] = kFlagDither;
++                } else {
++                    job.wave[0] = kWaveAnim;
++                    job.flags[0] = kFlagDither;
++                }
++                if (cfg.flagsOverride) job.flags[0] = cfg.flagsOverride;
++                job.umode[0] = kUpdatePartial;
++                didUpdate = true;
+             } else {
+-                const int maxRects = (mode == kModeQuality || mode == kModeFast ||
+-                                      mode == kModeA2 || mode == kModeRegal ||
+-                                      mode == kModeDu || mode == kModeXmode)
+-                        ? 1
+-                        : 3;
+-                const int nr = findRects(luma, grid, rects, maxRects);
++                // Each 0x700c costs ~45-55 ms in the kernel regardless of rect
++                // size, so one bounding rect per frame is always faster than
++                // multiple scattered rects. Merge everything to one rect.
++                const int maxRects = 1;
++                android::Rect limit = mLuma[lumaIdx].damage;
++                if (limit.isEmpty()) {
++                    limit = android::Rect(0, 0, static_cast<int32_t>(kWidth),
++                                          static_cast<int32_t>(kHeight));
++                }
++                int nr = findRects(luma, grid, rects, maxRects, limit);
++                if (nr > 1) {
++                    // Every rect is a separate 0x700c; merge into the bounding
++                    // box when it is not much larger than the covered area.
++                    u32 ml = kWidth, mt = kHeight, mr = 0, mb = 0;
++                    u64 sum = 0;
++                    for (int i = 0; i < nr; i++) {
++                        ml = std::min(ml, rects[i].left);
++                        mt = std::min(mt, rects[i].top);
++                        mr = std::max(mr, rects[i].left + rects[i].w);
++                        mb = std::max(mb, rects[i].top + rects[i].h);
++                        sum += static_cast<u64>(rects[i].w) * rects[i].h;
++                    }
++                    const u64 bbox = static_cast<u64>(mr - ml) * (mb - mt);
++                    if (bbox <= sum * 2) {
++                        rects[0] = Rect{ml, mt, mr - ml, mb - mt};
++                        nr = 1;
++                    }
++                }
++                if (carry && carryNr > 0) {
++                    // The replaced pending job's tiles were already diffed
++                    // against the last processed frame; include them so the
++                    // hashes (now advanced) cannot hide those changes.
++                    u32 ml = kWidth, mt = kHeight, mr = 0, mb = 0;
++                    for (int i = 0; i < nr; i++) {
++                        ml = std::min(ml, rects[i].left);
++                        mt = std::min(mt, rects[i].top);
++                        mr = std::max(mr, rects[i].left + rects[i].w);
++                        mb = std::max(mb, rects[i].top + rects[i].h);
++                    }
++                    for (int i = 0; i < carryNr; i++) {
++                        ml = std::min(ml, carryRects[i].left);
++                        mt = std::min(mt, carryRects[i].top);
++                        mr = std::max(mr, carryRects[i].left + carryRects[i].w);
++                        mb = std::max(mb, carryRects[i].top + carryRects[i].h);
++                    }
++                    if (mr > ml && mb > mt) {
++                        rects[0] = Rect{ml, mt, mr - ml, mb - mt};
++                        nr = 1;
++                    }
++                }
+                 if (nr > 0) {
+                     didUpdate = true;
+                     job.temp = cfg.tempOverride;
+                     job.minIv = mode == kModeQuality ? 80
+                             : mode == kModeA2        ? kA2MinIntervalMs
+                                                      : 0;
+-                    // a2 uses the stock async scribble path: 0x700c returns
+-                    // immediately and the EPDC worker consumes the queue.
+-                    job.scheme = mode == kModeA2 ? kSchemeScribble : cfg.scheme;
++                    // The handwrite flag already selects the fast kernel path
++                    // under scheme 1, so a2 needs no scheme switch.
++                    job.scheme = cfg.scheme;
+                     if (mode == kModeQuality) {
+                         Rect full{0, 0, kWidth, kHeight};
+                         convertRect(luma, stage, full, useDither);
+@@ -970,7 +3386,6 @@ struct EinkEpdSink::Impl {
+                         job.flags[0] = cfg.flagsOverride ? cfg.flagsOverride : kFlagDither;
+                         job.copyFull = true;
+                     } else {
+-                        int autoN = 0;
+                         for (int i = 0; i < nr; i++) {
+                             Rect r = rects[i];
+                             alignRect(&r);
+@@ -981,7 +3396,6 @@ struct EinkEpdSink::Impl {
+                             } else if (mode == kModeBalanced) {
+                                 job.wave[i] = kWaveAuto;
+                                 job.flags[i] = kFlagDither;
+-                                autoN++;
+                             } else if (mode == kModeFast) {
+                                 job.wave[i] = kWaveGl16;
+                                 job.flags[i] = kFlagDither;
+@@ -995,33 +3409,22 @@ struct EinkEpdSink::Impl {
+                                 job.wave[i] = kWaveXmode;
+                                 job.flags[i] = kFlagDither;
+                             } else if (mode == kModeA2) {
+-                                job.wave[i] = kWaveDu;
++                                // User wave 4 is real A2 (internal mode 6,
++                                // 10 frames at room temperature vs 22 for DU).
++                                job.wave[i] = kWaveAnim;
+                                 job.flags[i] = kFlagDither;
+                             } else {
+                                 job.wave[i] = kWaveAnim;
+                                 job.flags[i] = kFlagDither;
+                             }
+                             if (cfg.flagsOverride) job.flags[i] = cfg.flagsOverride;
++                            // Normal frames keep flags=0x20000. The rect-only
++                            // 0x60000 handwrite path is not visibly reliable
++                            // for screen-capture frames and its async queueing
++                            // can flood the EPDC; raw pen uses 0x20000 too.
+                             job.umode[i] = kUpdatePartial;
+                         }
+-                        if (mode == kModeBalanced && nr > 1 && autoN >= 1) {
+-                            u32 ml = kWidth, mt = kHeight, mr = 0, mb = 0;
+-                            for (int i = 0; i < nr; i++) {
+-                                if (rects[i].left < ml) ml = rects[i].left;
+-                                if (rects[i].top < mt) mt = rects[i].top;
+-                                if (rects[i].left + rects[i].w > mr) mr = rects[i].left + rects[i].w;
+-                                if (rects[i].top + rects[i].h > mb) mb = rects[i].top + rects[i].h;
+-                            }
+-                            Rect merged{ml, mt, mr - ml, mb - mt};
+-                            alignRect(&merged);
+-                            rects[0] = merged;
+-                            job.nr = 1;
+-                            job.wave[0] = kWaveAuto;
+-                            job.umode[0] = kUpdatePartial;
+-                            job.flags[0] = cfg.flagsOverride ? cfg.flagsOverride : kFlagDither;
+-                        } else {
+-                            job.nr = nr;
+-                        }
++                        job.nr = nr;
+                         for (int i = 0; i < job.nr; i++) {
+                             job.rects[i] = rects[i];
+                             convertRect(luma, stage, rects[i], useDither);
+@@ -1029,36 +3432,129 @@ struct EinkEpdSink::Impl {
+                     }
+                 }
+             }
+-            job.convMs = nowMs() - convStart;
++            job.prodMs = nowMs() - convStart;
++            job.prodDoneMs = nowMs();
++            if (penHoldUi()) {
++                didUpdate = false;
++                mPenFullResyncNeeded.store(true, std::memory_order_release);
++            }
++            // mPenResyncDoneSeq and mPenGhostRect are now cleared in ioctlLoop
++            // only after the resync update actually commits (never dropped on
++            // an overlapping pen-down).
+ 
+             {
+                 std::lock_guard<std::mutex> lock(mMutex);
+                 if (didUpdate) {
++                    if (mPendingJobValid && mPendingStageIdx >= 0) {
++                        mStage[mPendingStageIdx].state = StageState::Free;
++                    }
+                     mPendingJob = job;
+                     mPendingStageIdx = stageIdx;
+                     mPendingJobValid = true;
+                     mStage[stageIdx].state = StageState::Pending;
++                    lastLumaIdx = lumaIdx;
++                    lastLumaSeq = mLuma[lumaIdx].seq;
+                 }
+                 mLuma[lumaIdx].state = LumaState::Free;
++                mLuma[lumaIdx].damage.clear();
+                 if (!didUpdate) mStage[stageIdx].state = StageState::Free;
+             }
+             mCv.notify_all();
+ 
+             if (didUpdate) {
+                 lastChangeMs = nowMs();
++                mLastActivityMs.store(lastChangeMs, std::memory_order_relaxed);
++                recentUpdates[recentIdx] = lastChangeMs;
++                recentIdx = (recentIdx + 1) & 7;
+                 const bool fullGc16 =
+                         job.nr == 1 && job.umode[0] == kUpdateFull && job.wave[0] == kWaveGc16;
++                u64 jobArea = 0;
++                for (int i = 0; i < job.nr; i++) {
++                    jobArea += static_cast<u64>(job.rects[i].w) * job.rects[i].h;
++                }
++                const bool pageCandidate = !fullGc16 && !job.copyFull && !job.penResync &&
++                        jobArea >= kPageMinArea;
++                if (!controlPending && pageRefreshOn) {
++                    if (fullGc16) {
++                        pagePending = false;
++                        pageDue = false;
++                        pageTurns = 0;
++                        pageCleanupInflight = false;
++                    } else if (pagePending) {
++                        // Any update during the page burst moves the settle
++                        // deadline instead of counting a new page.
++                        pageQuietSince = lastChangeMs;
++                        pageBurstFrames++;
++                    } else if (pageCandidate) {
++                        pagePending = true;
++                        pageQuietSince = lastChangeMs;
++                        pageBurstStartMs = lastChangeMs;
++                        pageBurstFrames = 1;
++                        pageSnapDirty = dirtyUpdates;
++                        pageSnapGhost = ghostPixels;
++                        memcpy(pageSnapTiles, dirtyTiles, sizeof(dirtyTiles));
++                    }
++                }
+                 if (fullGc16) {
+                     dirtyUpdates = 0;
++                    memset(dirtyTiles, 0, sizeof(dirtyTiles));
++                    ghostPixels = 0;
++                    motionDirty = false;
++                    motionRect = Rect{};
++                    if (controlPending) {
++                        memset(afterTiles, 0, sizeof(afterTiles));
++                        afterGhostPixels = 0;
++                    }
++                } else if (job.penResync) {
++                    dirtyUpdates++;
++                    u8* tiles = controlPending ? afterTiles : dirtyTiles;
++                    u64* energy = controlPending ? &afterGhostPixels : &ghostPixels;
++                    if (job.penGhost.w > 0 && job.penGhost.h > 0) {
++                        markTiles(tiles, job.penGhost);
++                        *energy += static_cast<u64>(job.penGhost.w) * job.penGhost.h;
++                    }
++                    if (controlPending) updatesAfterControl++;
+                 } else {
+                     dirtyUpdates++;
++                    u8* tiles = controlPending ? afterTiles : dirtyTiles;
++                    u64* energy = controlPending ? &afterGhostPixels : &ghostPixels;
++                    for (int i = 0; i < job.nr; i++) {
++                        markTiles(tiles, job.rects[i]);
++                        *energy += static_cast<u64>(job.rects[i].w) * job.rects[i].h;
++                    }
++                    if (controlPending) updatesAfterControl++;
++                    if (mode == kModeA2 || mode == kModeDu || mode == kModeXmode) {
++                        motionDirty = true;
++                        motionLastMs = lastChangeMs;
++                        for (int i = 0; i < job.nr; i++) {
++                            if (motionRect.w == 0 || motionRect.h == 0) {
++                                motionRect = job.rects[i];
++                            } else {
++                                const u32 ml = std::min(motionRect.left, job.rects[i].left);
++                                const u32 mt = std::min(motionRect.top, job.rects[i].top);
++                                const u32 mr = std::max(motionRect.left + motionRect.w,
++                                                        job.rects[i].left + job.rects[i].w);
++                                const u32 mb = std::max(motionRect.top + motionRect.h,
++                                                        job.rects[i].top + job.rects[i].h);
++                                motionRect = Rect{ml, mt, mr - ml, mb - mt};
++                            }
++                        }
++                    }
+                 }
+             }
+         }
+     }
+ 
+     long submitUpdate(const Rect& r, u32 wave, u32 umode, u32 flags, u32 temp, long capMs,
+-                      long convMs, long cpyMs, bool log) {
++                      long fenceMs, long lumaMs, long prodMs, long qwMs, long latMs,
++                      long cpyMs, bool log) {
++        // Pair with setDisplayOn(false): raise busy first, then re-check the
++        // power flag so a display-off can never race an EPDC ioctl.
++        mIoctlBusy.store(true, std::memory_order_release);
++        if (!mDisplayOn.load(std::memory_order_acquire)) {
++            mIoctlBusy.store(false, std::memory_order_release);
++            return -1;
++        }
+         EbcUpdate u{};
+         u.top = r.top;
+         u.left = r.left;
+@@ -1069,18 +3565,25 @@ struct EinkEpdSink::Impl {
+         u.update_marker = ++mMarker;
+         u.temperature = temp;
+         u.flags = flags;
++        u.dither = base::GetIntProperty("debug.sf.eink_sink.ebc_dither", 0);
++        u.quant_bit = base::GetIntProperty("debug.sf.eink_sink.ebc_quant_bit", 0);
+         const long t0 = nowMs();
+         const long ret = ioctl(mEbcFd, 0x700c, &u);
+         const long dt = nowMs() - t0;
+         if (log) {
+-            ALOGI("upd [%u,%u %ux%u] w=%u m=%u f=0x%05x #%u cap=%ld cv=%ld cp=%ld dt=%ldms r=%ld",
+-                  r.left, r.top, r.w, r.h, wave, umode, flags, u.update_marker, capMs, convMs,
+-                  cpyMs, dt, ret);
++            u32 qsub = 0, qdone = 0;
++            const bool qok = readQ(&qsub, &qdone);
++            ALOGI("upd [%u,%u %ux%u] w=%u m=%u f=0x%05x d=%d qb=%d #%u cap=%ld fen=%ld lum=%ld prd=%ld "
++                  "qw=%ld lat=%ld cp=%ld dt=%ldms r=%ld q=%u:%u",
++                  r.left, r.top, r.w, r.h, wave, umode, flags, u.dither, u.quant_bit, u.update_marker, capMs, fenceMs,
++                  lumaMs, prodMs, qwMs, latMs, cpyMs, dt, ret, qok ? qsub : 0, qok ? qdone : 0);
+         }
+-        return ret;
++        mIoctlBusy.store(false, std::memory_order_release);
++        return dt;
+     }
+ 
+     void ioctlLoop() {
++        pinToBigCluster("EinkEpdIoctl", -4);
+         ensureMiscDir();
+         // The first frame is composed long before boot_completed, when init
+         // chmods /dev/ebc 0666. Wait for the node to become usable instead of
+@@ -1105,39 +3608,223 @@ struct EinkEpdSink::Impl {
+         }
+         // Unknown until the first job applies its scheme.
+         u32 appliedScheme = 0xffffffffu;
++        mStatusFd = open("/sys/devices/sepdc/status", O_RDONLY | O_CLOEXEC);
+ 
+         long lastUpdateMs = 0;
++        long lastPenUpdateMs = 0;
+         for (;;) {
+             Job job;
+             int stageIdx = -1;
++            Rect penRect;
++            bool havePen = false;
+             {
+                 std::unique_lock<std::mutex> lock(mMutex);
+-                mCv.wait(lock, [&] { return mStop || mPendingJobValid; });
+-                if (mStop && !mPendingJobValid) break;
+-                job = mPendingJob;
+-                stageIdx = mPendingStageIdx;
+-                mPendingJobValid = false;
+-                if (stageIdx >= 0) mStage[stageIdx].state = StageState::Copying;
++                mCv.wait(lock, [&] { return mStop || mPendingJobValid || mPenPending.valid; });
++                if (mPenPending.valid) {
++                    // Leave the dirty rect in place while waiting out the pen
++                    // interval; the pen thread keeps coalescing new segments
++                    // into it so one update covers everything drawn meanwhile.
++                    havePen = true;
++                } else {
++                    if (mStop && !mPendingJobValid) break;
++                    job = mPendingJob;
++                    stageIdx = mPendingStageIdx;
++                    mPendingJobValid = false;
++                    if (stageIdx >= 0) mStage[stageIdx].state = StageState::Copying;
++                }
+             }
+             mCv.notify_all();
+ 
+-            if (job.scheme != appliedScheme) {
+-                u32 s = job.scheme;
+-                const int r = ioctl(mEbcFd, 0x7006, &s);
+-                if (logEnabled()) ALOGI("0x7006 scheme=%u ret=%d", s, r);
+-                if (r == 0) appliedScheme = job.scheme;
++            if (!mDisplayOn.load(std::memory_order_relaxed)) {
++                if (havePen) {
++                    std::lock_guard<std::mutex> lock(mMutex);
++                    mPenPending.valid = false;
++                } else {
++                    if (stageIdx >= 0) {
++                        std::lock_guard<std::mutex> lock(mMutex);
++                        mStage[stageIdx].state = StageState::Free;
++                    }
++                    if (job.kind == kJOBControl) {
++                        mControlRan.store(false, std::memory_order_release);
++                        mControlDone.fetch_add(1, std::memory_order_release);
++                    } else if (job.kind == kJOBFrame) {
++                        mForceFullFrame.store(true, std::memory_order_relaxed);
++                    }
++                }
++                mCv.notify_all();
++                continue;
++            }
++
++            if (mResetSchemeOnWake.exchange(false, std::memory_order_acq_rel)) {
++                appliedScheme = kSchemeNormal;
++            }
++            if (havePen) {
++                // Pen ink goes first. It uses the configured flags (normal
++                // 0x20000 sync path by default) so updates are visibly drawn.
++                const long minIv = std::max<long>(
++                        0, base::GetIntProperty("debug.sf.eink_pen.min_interval_ms",
++                                                static_cast<int>(kPenMinIntervalMs)));
++                const long wait = lastPenUpdateMs + minIv - nowMs();
++                if (wait > 0) sleepMs(wait);
++                u32 penFlags = kFlagDither;
++                bool haveRect = false;
++                {
++                    std::lock_guard<std::mutex> lock(mMutex);
++                    if (mPenPending.valid) {
++                        penRect = mPenPending.rect;
++                        penFlags = mPenPending.flags;
++                        alignRect(&penRect);
++                        copyRectToEbc(mPenBg, mEbc, penRect);
++                        mPenPending.valid = false;
++                        haveRect = true;
++                    }
++                }
++                if (haveRect) {
++                    const long t0 = nowMs();
++                    if (mPenUpdateCount.load(std::memory_order_relaxed) == 0) {
++                        mPenFirstLatMs.store(
++                                t0 - mPenDownMs.load(std::memory_order_relaxed),
++                                std::memory_order_relaxed);
++                    }
++                    const long prev = mPenLastSubmitMs.exchange(t0, std::memory_order_relaxed);
++                    if (prev > 0) {
++                        const long gap = t0 - prev;
++                        if (gap > mPenGapMaxMs.load(std::memory_order_relaxed)) {
++                            mPenGapMaxMs.store(gap, std::memory_order_relaxed);
++                        }
++                    }
++                    mPenUpdateCount.fetch_add(1, std::memory_order_relaxed);
++                    // Stock pen uses scheme 3 (SCRIBBLE) + wave 1 (DU) +
++                    // flags 0x60000 for ~0-3 ms ioctl latency.
++                    const u32 penScheme = static_cast<u32>(std::max(
++                            1, base::GetIntProperty("debug.sf.eink_pen.scheme", 3)));
++                    if (penScheme != appliedScheme) {
++                        u32 s = penScheme;
++                        const int r = ioctl(mEbcFd, 0x7006, &s);
++                        if (penLogEnabled()) {
++                            ALOGI("0x7006 pen scheme=%u ret=%d", s, r);
++                        }
++                        if (r == 0) appliedScheme = penScheme;
++                    }
++                    // Scheme 3/SCRIBBLE only accepts updates carrying the
++                    // handwrite bit; never let a stale pen file without 0x40000
++                    // silently drop the whole live stroke.
++                    u32 submitPenFlags = penFlags;
++                    if (appliedScheme == 3u) submitPenFlags |= kFlagHandwrite;
++                    submitUpdate(penRect, static_cast<u32>(std::max(
++                                    1, base::GetIntProperty("debug.sf.eink_pen.wave",
++                                                            static_cast<int>(kWaveDu)))),
++                                 kUpdatePartial, submitPenFlags, kTempDefault, 0, 0, 0, 0, 0, 0, 0,
++                                 penLogEnabled());
++                    lastPenUpdateMs = nowMs();
++                    lastUpdateMs = lastPenUpdateMs;
++                }
++                continue;
++            }
++
++            if (job.kind == kJOBControl) {
++                const long lastIn = mLastInputMs.load(std::memory_order_relaxed);
++                const bool inputRecent =
++                        lastIn != 0 && nowMs() - lastIn < kCleanupInputQuietMs;
++                const long lastPenAt = mPenUpMs.load(std::memory_order_relaxed);
++                const long penQuietMs = std::max<long>(
++                        0, base::GetIntProperty("debug.sf.eink_sink.cleanup_pen_quiet_ms",
++                                                static_cast<int>(kCleanupPenQuietMs)));
++                const bool penRecent =
++                        lastPenAt != 0 && nowMs() - lastPenAt < penQuietMs;
++                if (penHoldUi() || (job.idleCleanup && (inputRecent || penRecent))) {
++                    if (logEnabled()) {
++                        ALOGI("cleanup deferred (%s)",
++                              penHoldUi() ? "pen" : (penRecent ? "pen-quiet" : "input"));
++                    }
++                    mControlRan.store(false, std::memory_order_release);
++                    mControlDone.fetch_add(1, std::memory_order_release);
++                    mCv.notify_all();
++                    continue;
++                }
++            }
++            // A stroke may have started after this frame job was queued:
++            // discard it so raw ink has exclusive use of the panel.
++            if (penHoldUi()) {
++                if (job.kind == kJOBFrame) {
++                    mPenFullResyncNeeded.store(true, std::memory_order_release);
++                }
++                if (stageIdx >= 0) {
++                    std::lock_guard<std::mutex> lock(mMutex);
++                    mStage[stageIdx].state = StageState::Free;
++                }
++                mCv.notify_all();
++                continue;
++            }
++
++            {
++                // Dedicated pen path: keep the pen scheme (3/SCRIBBLE) active
++                // during pen updates, pen-exit resync, and a short idle hold
++                // (scheme_hold_ms) after pen-up while still in a pen-enabled
++                // app. Switching back to scheme=1 immediately after pen resync
++                // causes the kernel to stall synchronously for 300-680 ms on
++                // the very next A2/0x20000 update, blocking subsequent strokes.
++                const u32 penScheme = static_cast<u32>(std::max(
++                        1, base::GetIntProperty("debug.sf.eink_pen.scheme", 3)));
++                const bool isPenResyncJob = job.kind == kJOBFrame && job.penResync;
++                const long holdMs = std::max<long>(
++                        0, base::GetIntProperty("debug.sf.eink_pen.scheme_hold_ms", 1500));
++                const long penUpAt = mPenUpMs.load(std::memory_order_relaxed);
++                bool holdPenScheme = (job.kind == kJOBFrame) && holdMs > 0 &&
++                        appliedScheme == penScheme && penUpAt > 0 &&
++                        (nowMs() - penUpAt) < holdMs;
++                if (holdPenScheme) {
++                    bool penOn = false;
++                    u32 dummyFlags = 0;
++                    int dummyFlip = 0;
++                    loadPenCfg(&penOn, &dummyFlags, &dummyFlip);
++                    if (!penOn) holdPenScheme = false;
++                }
++                const u32 targetScheme =
++                        (isPenResyncJob || holdPenScheme) ? penScheme : job.scheme;
++                if (targetScheme != appliedScheme) {
++                    u32 s = targetScheme;
++                    const int r = ioctl(mEbcFd, 0x7006, &s);
++                    if (logEnabled()) ALOGI("0x7006 scheme=%u ret=%d", s, r);
++                    if (r == 0) appliedScheme = targetScheme;
++                }
+             }
+ 
+             const bool log = logEnabled();
+             long cpyMs = 0;
+-            if (job.kind == kJOBFrame && stageIdx >= 0) {
++            bool dropForPen = false;
++            if (job.kind == kJOBFrame && job.cleanShadow) {
++                // No luma was available after pen-up: restore the clean app
++                // shadow over the raw-ink region. mPenCleanBg itself stays
++                // untouched; mEbc and the raw-ink shadow mPenBg are restored.
++                const long cpy0 = nowMs();
++                std::lock_guard<std::mutex> lock(mMutex);
++                if (penHoldUi()) {
++                    dropForPen = true;
++                    mPenFullResyncNeeded.store(true, std::memory_order_release);
++                } else if (mPenCleanBg != nullptr && mPenBg != nullptr && mEbc != nullptr) {
++                    for (int i = 0; i < job.nr; i++) {
++                        copyRectToEbc(mPenCleanBg, mEbc, job.rects[i]);
++                        copyRectToEbc(mPenCleanBg, mPenBg, job.rects[i]);
++                    }
++                }
++                cpyMs = nowMs() - cpy0;
++            } else if (job.kind == kJOBFrame && stageIdx >= 0) {
+                 const long cpy0 = nowMs();
+                 const u8* src = mStage[stageIdx].data.get();
+-                if (job.copyFull) {
++                std::lock_guard<std::mutex> lock(mMutex);
++                if (penHoldUi()) {
++                    dropForPen = true;
++                    mPenFullResyncNeeded.store(true, std::memory_order_release);
++                } else if (job.copyFull) {
+                     memcpy(mEbc, src, kEbcBytes);
++                    if (mPenBg != nullptr) memcpy(mPenBg, src, kEbcBytes);
++                    if (mPenCleanBg != nullptr) memcpy(mPenCleanBg, src, kEbcBytes);
+                 } else {
+                     for (int i = 0; i < job.nr; i++) {
+                         copyRectToEbc(src, mEbc, job.rects[i]);
++                        if (mPenBg != nullptr) copyRectToEbc(src, mPenBg, job.rects[i]);
++                        if (mPenCleanBg != nullptr) copyRectToEbc(src, mPenCleanBg, job.rects[i]);
+                     }
+                 }
+                 cpyMs = nowMs() - cpy0;
+@@ -1149,6 +3836,18 @@ struct EinkEpdSink::Impl {
+                 }
+                 mCv.notify_all();
+             }
++            if (dropForPen || penHoldUi()) continue;
++
++            if (!mDisplayOn.load(std::memory_order_relaxed)) {
++                if (job.kind == kJOBControl) {
++                    mControlRan.store(false, std::memory_order_release);
++                    mControlDone.fetch_add(1, std::memory_order_release);
++                } else if (job.kind == kJOBFrame) {
++                    mForceFullFrame.store(true, std::memory_order_relaxed);
++                }
++                mCv.notify_all();
++                continue;
++            }
+ 
+             if (job.minIv > 0) {
+                 const long wait = lastUpdateMs + job.minIv - nowMs();
+@@ -1156,13 +3855,69 @@ struct EinkEpdSink::Impl {
+             }
+             if (job.kind == kJOBControl) {
+                 if (log) ALOGI("cleanup submit");
+-                submitUpdate(job.rects[0], job.wave[0], job.umode[0], job.flags[0], job.temp, 0, 0,
+-                             0, log);
++                const u32 ctrlFlags = appliedScheme == 3u ? (job.flags[0] | kFlagHandwrite)
++                                                          : job.flags[0];
++                const long dt = submitUpdate(job.rects[0], job.wave[0], job.umode[0],
++                                             ctrlFlags, job.temp, 0, 0, 0, 0, 0, 0, 0, log);
++                const bool ran = dt >= 0;
++                if (benchEnabled() && ran) {
++                    benchAccum(job.rects[0].w, job.rects[0].h, dt, 0, false);
++                    benchTick();
++                }
+                 lastUpdateMs = nowMs();
++                mControlRan.store(ran, std::memory_order_release);
++                mControlDone.fetch_add(1, std::memory_order_release);
++                mCv.notify_all();
+             } else if (job.kind == kJOBFrame) {
++                const bool bench = benchEnabled();
+                 for (int i = 0; i < job.nr; i++) {
+-                    submitUpdate(job.rects[i], job.wave[i], job.umode[i], job.flags[i], job.temp,
+-                                 0, i == 0 ? job.convMs : 0, i == 0 ? cpyMs : 0, log);
++                    const long t0 = nowMs();
++                    const long lat = i == 0 ? t0 - job.submitMs : 0;
++                    if (i == 0 && job.penResync && penLogEnabled()) {
++                        ALOGI("pen resync lat=%ld ghost=[%u,%u %ux%u]",
++                              t0 - mPenUpMs.load(std::memory_order_relaxed),
++                              job.penGhost.left, job.penGhost.top, job.penGhost.w, job.penGhost.h);
++                    }
++                    // SCHEME_HANDWRITE (3) silently rejects non-handwrite updates
++                    // (flags without 0x40000). Keep kFlagHandwrite set whenever
++                    // scheme 3 is active, and prefer DU (wave 1) for fast ~1 ms
++                    // partial pen resyncs instead of wave 4 (~207 ms).
++                    u32 submitFlags = job.flags[i];
++                    u32 submitWave = job.wave[i];
++                    if (appliedScheme == 3u) {
++                        submitFlags |= kFlagHandwrite;
++                        if (job.penResync) {
++                            const int rw = base::GetIntProperty(
++                                    "debug.sf.eink_pen.resync_wave",
++                                    static_cast<int>(kWaveDu));
++                            if (rw >= 0) submitWave = static_cast<u32>(rw);
++                        } else {
++                            const int hw = base::GetIntProperty("debug.sf.eink_pen.hold_wave",
++                                                                static_cast<int>(kWaveDu));
++                            if (hw >= 0) submitWave = static_cast<u32>(hw);
++                        }
++                    }
++                    const long dt = submitUpdate(
++                            job.rects[i], submitWave, job.umode[i], submitFlags, job.temp,
++                            i == 0 ? job.capMs : 0, i == 0 ? job.fenceMs : 0,
++                            i == 0 ? job.lumaMs : 0, i == 0 ? job.prodMs : 0,
++                            i == 0 ? t0 - job.prodDoneMs : 0, lat, i == 0 ? cpyMs : 0, log);
++                    if (dt < 0) break;
++                    if (i == 0 && job.penResync) {
++                        std::lock_guard<std::mutex> lock(mMutex);
++                        if (job.penSeq > mPenResyncDoneSeq.load(std::memory_order_relaxed)) {
++                            mPenResyncDoneSeq.store(job.penSeq, std::memory_order_release);
++                        }
++                        if (!mPenBusy.load(std::memory_order_acquire) &&
++                            job.penSeq == mPenStrokeSeq.load(std::memory_order_acquire)) {
++                            mPenGhostRect = Rect{};
++                        }
++                    }
++                    if (bench) benchAccum(job.rects[i].w, job.rects[i].h, dt, lat, i == 0);
++                }
++                if (bench) {
++                    benchFrame();
++                    benchTick();
+                 }
+                 lastUpdateMs = nowMs();
+             }
+@@ -1172,6 +3927,8 @@ struct EinkEpdSink::Impl {
+             }
+         }
+         if (mEbc != nullptr) munmap(mEbc, kEbcBytes);
++        if (mStatusFd >= 0) close(mStatusFd);
++        mStatusFd = -1;
+         if (mEbcFd >= 0) close(mEbcFd);
+         mEbc = nullptr;
+         mEbcFd = -1;
+@@ -1194,8 +3951,47 @@ bool EinkEpdSink::isEnabled() const {
+     return base::GetBoolProperty("debug.sf.eink_sink", false);
+ }
+ 
+-void EinkEpdSink::submitFrame(const sp<GraphicBuffer>& buffer, base::unique_fd fence) {
+-    mImpl->submit(buffer, std::move(fence));
++bool EinkEpdSink::selfCapture() const {
++    return base::GetBoolProperty("debug.sf.eink_sink.self_capture", false);
++}
++
++void EinkEpdSink::start() {
++    mImpl->ensureStarted();
++}
++
++bool EinkEpdSink::wantsCapture(const android::Rect& damage) const {
++    // Pace on the real EPDC queue instead of a fixed period: capture whenever
++    // the driver has room, with a small gap so a burst of SF frames does not
++    // force back-to-back GPU compositions. Large updates (video, full-screen
++    // animations) are paced much harder so they cannot monopolize the queue
++    // and make small UI updates feel unresponsive.
++    const long last = mImpl->mLastSubmitMs.load(std::memory_order_relaxed);
++    const long now = nowMs();
++    const u32 depth = mImpl->queueDepth();
++    const int64_t area = static_cast<int64_t>(damage.getWidth()) * damage.getHeight();
++    const bool large = area > (static_cast<int64_t>(kWidth) * kHeight) / 4;
++    if (large) {
++        const long largeGap = base::GetIntProperty("debug.sf.eink_sink.large_gap_ms", 0);
++        if (last != 0 && now - last < largeGap) return false;
++        return depth < static_cast<u32>(
++                std::max(1, base::GetIntProperty("debug.sf.eink_sink.large_max_depth", 4)));
++    }
++    const long gap = base::GetIntProperty("debug.sf.eink_sink.min_gap_ms", 12);
++    if (last != 0 && now - last < gap) return false;
++    return depth < 2;
++}
++
++void EinkEpdSink::submitFrame(const sp<GraphicBuffer>& buffer, base::unique_fd fence,
++                              const android::Rect& damage) {
++    mImpl->submit(buffer, std::move(fence), damage);
++}
++
++void EinkEpdSink::noteDamage(const android::Rect& damage) {
++    mImpl->noteDamage(damage);
++}
++
++void EinkEpdSink::setDisplayOn(bool on, int rotation) {
++    mImpl->setDisplayOn(on, rotation);
+ }
+ 
+ } // namespace android::compositionengine
+diff --git a/services/surfaceflinger/CompositionEngine/src/Output.cpp b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+index 1546f35..daf591b 100644
+--- a/services/surfaceflinger/CompositionEngine/src/Output.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+@@ -883,12 +883,31 @@ void Output::updateCompositionState(const compositionengine::CompositionRefreshA
+ 
+     mLayerRequestingBackgroundBlur = findLayerRequestingBackgroundComposition();
+     bool forceClientComposition = mLayerRequestingBackgroundBlur != nullptr;
+-    // E-ink sink: compose the physical panel once on the GPU into the client target, which
+-    // EinkEpdSink reads directly for /dev/ebc updates instead of HWC device composition
+-    // plus a separate userspace screenshot capture.
+-    const bool forceClientCompositionForSink =
++    // E-ink sink: compose the physical panel on the GPU into the client target only when the
++    // sink will actually read it, and keep accumulating damage while captures are throttled so
++    // the last change before the screen goes quiet is never lost.
++    const bool sinkEnabled =
+             EinkEpdSink::get().isEnabled() &&
+             getDisplayIdVariant().and_then(asPhysicalDisplayId).has_value();
++    const bool sinkSelfCapture = sinkEnabled && EinkEpdSink::get().selfCapture();
++    if (sinkSelfCapture) {
++        // Start the in-tree self-capture workers; no forced client composition
++        // is needed, so SurfaceFlinger's normal composition/input path is left
++        // untouched. Accumulate the compositor dirty region; finishFrame()
++        // forwards it to the sink after the frame is queued.
++        EinkEpdSink::get().start();
++        mSinkPendingDamage.orSelf(getState().transform.transform(getDirtyRegion()));
++    } else if (sinkEnabled) {
++        mSinkPendingDamage.orSelf(getState().transform.transform(getDirtyRegion()));
++    } else {
++        mSinkPendingDamage.clear();
++    }
++    const bool sinkClientCapture = sinkEnabled && !sinkSelfCapture;
++    const bool forceClientCompositionForSink =
++            sinkClientCapture && !mSinkPendingDamage.isEmpty() &&
++            EinkEpdSink::get().wantsCapture(mSinkPendingDamage.getBounds());
++    mSinkCaptureThisFrame = forceClientCompositionForSink;
++    mSinkDamageThisFrame = forceClientCompositionForSink ? mSinkPendingDamage : Region();
+ 
+     auto* properties = getOverlaySupport();
+ 
+@@ -1392,17 +1411,36 @@ void Output::finishFrame(GpuCompositionResult&& result) {
+     }
+     const std::shared_ptr<renderengine::ExternalTexture> sinkTexture =
+             buffer ? buffer : result.sinkBuffer;
+-    if (EinkEpdSink::get().isEnabled() && outputState.usesClientComposition &&
++    const bool sinkCapture = mSinkCaptureThisFrame;
++    const Region sinkDamage = mSinkDamageThisFrame;
++    mSinkCaptureThisFrame = false;
++    mSinkDamageThisFrame.clear();
++    if (sinkCapture && outputState.usesClientComposition &&
+         getDisplayIdVariant().and_then(asPhysicalDisplayId) && sinkTexture != nullptr &&
+         sinkTexture->getBuffer() != nullptr) {
+-        base::unique_fd sinkFence;
+-        if (optReadyFence->get() >= 0) {
+-            sinkFence.reset(dup(optReadyFence->get()));
++        const Region damage =
++                sinkDamage.intersect(outputState.framebufferSpace.getBoundsAsRect());
++        if (!damage.isEmpty()) {
++            base::unique_fd sinkFence;
++            if (optReadyFence->get() >= 0) {
++                sinkFence.reset(dup(optReadyFence->get()));
++            }
++            mSinkPendingDamage.clear();
++            EinkEpdSink::get().submitFrame(sinkTexture->getBuffer(), std::move(sinkFence),
++                                          damage.getBounds());
+         }
+-        EinkEpdSink::get().submitFrame(sinkTexture->getBuffer(), std::move(sinkFence));
+     }
+     // swap buffers (presentation)
+     mRenderSurface->queueBuffer(std::move(*optReadyFence), getHdrSdrRatio(buffer));
++
++    // Self-capture mode: tell the E Ink sink about the newly presented dirty
++    // region after queueBuffer, so it never wakes before the frame is queued.
++    if (EinkEpdSink::get().isEnabled() && EinkEpdSink::get().selfCapture() &&
++        getDisplayIdVariant().and_then(asPhysicalDisplayId).has_value() &&
++        !mSinkPendingDamage.isEmpty()) {
++        EinkEpdSink::get().noteDamage(mSinkPendingDamage.getBounds());
++        mSinkPendingDamage.clear();
++    }
+ }
+ 
+ void Output::updateProtectedContentState() {
+diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
+index 6338965..acec3ac 100644
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -52,6 +52,7 @@
+ #include <compositionengine/DisplayColorProfile.h>
+ #include <compositionengine/DisplayColorProfileCreationArgs.h>
+ #include <compositionengine/DisplayCreationArgs.h>
++#include <compositionengine/EinkEpdSink.h>
+ #include <compositionengine/LayerFECompositionState.h>
+ #include <compositionengine/OutputLayer.h>
+ #include <compositionengine/RenderSurface.h>
+@@ -6316,7 +6317,15 @@ void SurfaceFlinger::setPhysicalDisplayPowerMode(const sp<DisplayDevice>& displa
+                                            .value_or(false);
+ 
+     const bool couldRefresh = display->isRefreshable();
++    const bool turningOn = (mode == hal::PowerMode::ON);
++    const int rot = static_cast<int>(display->getOrientation());
++    if (isInternalDisplay && !turningOn) {
++        compositionengine::EinkEpdSink::get().setDisplayOn(false, rot);
++    }
+     display->setPowerMode(mode);
++    if (isInternalDisplay && turningOn) {
++        compositionengine::EinkEpdSink::get().setDisplayOn(true, rot);
++    }
+     const bool canRefresh = display->isRefreshable();
+ 
+     if (couldRefresh && !canRefresh) {

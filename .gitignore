@@ -1,0 +1,11 @@
+release-assets/
+*.img
+*.img.gz
+*.img.zst
+*.img.xz
+*.tar.gz
+*.idsig
+**/build/
+*.bak
+*.log
+!docs/apply-gsi-patches.log

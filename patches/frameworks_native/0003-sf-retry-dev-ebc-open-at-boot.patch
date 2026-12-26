@@ -1,0 +1,204 @@
+From fd05855407785c41ff9a52a035c7ab0018af8661 Mon Sep 17 00:00:00 2001
+From: note3-build <note3-build@localhost>
+Date: Wed, 23 Dec 2026 12:19:11 +0530
+Subject: [PATCH 3/3] sf: retry /dev/ebc open at boot
+
+The first frame is composed long before boot_completed, when init chmods
+/dev/ebc 0666, so the ioctl thread's open could fail and the thread die
+silently, leaving the panel frozen for the whole boot. Retry for up to 60s.
+
+Change-Id: Iac7999991d54e7d51e85ee615d294f630248692e
+---
+ .../CompositionEngine/src/EinkEpdSink.cpp     | 68 +++++++++++--------
+ 1 file changed, 41 insertions(+), 27 deletions(-)
+
+diff --git a/services/surfaceflinger/CompositionEngine/src/EinkEpdSink.cpp b/services/surfaceflinger/CompositionEngine/src/EinkEpdSink.cpp
+index 4a63d34..3bbb322 100644
+--- a/services/surfaceflinger/CompositionEngine/src/EinkEpdSink.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/EinkEpdSink.cpp
+@@ -92,6 +92,11 @@ constexpr u32 kFlagDither = 0x20000u; // selects virt_buf_handwrite mmap source
+ 
+ constexpr u32 kTempDefault = 40u;
+ constexpr u32 kSchemeNormal = 1u;
++constexpr u32 kSchemeScribble = 3u; // async 0x700c submit, stock pen scheme
++// DU panel time measured ~54 ms; stay above it so the shared mmap is never
++// overwritten while the previous update is still being scanned out.
++constexpr long kA2MinIntervalMs = 70;
++constexpr long kControlMinIntervalMs = 300;
+ 
+ constexpr int kModeQuality = 0;
+ constexpr int kModeBalanced = 1;
+@@ -448,6 +453,7 @@ struct EinkEpdSink::Impl {
+         u32 umode[kMaxRects] = {};
+         u32 flags[kMaxRects] = {};
+         u32 temp = kTempDefault;
++        u32 scheme = kSchemeNormal;
+         bool copyFull = false;
+         long minIv = 0;
+         long capMs = 0;
+@@ -490,8 +496,6 @@ struct EinkEpdSink::Impl {
+     Job mPendingJob;
+     int mPendingStageIdx = -1;
+ 
+-    std::atomic<u32> mWantedScheme{kSchemeNormal};
+-
+     // Producer-owned state
+     u8 mGammaLut[256];
+     int mGamma = 100;
+@@ -774,7 +778,7 @@ struct EinkEpdSink::Impl {
+         }
+     }
+ 
+-    bool tryPushControl() {
++    bool tryPushControl(u32 scheme) {
+         std::lock_guard<std::mutex> lock(mMutex);
+         if (mPendingJobValid) return false;
+         Job job;
+@@ -785,6 +789,8 @@ struct EinkEpdSink::Impl {
+         job.umode[0] = kUpdateFull;
+         job.flags[0] = kFlagDither;
+         job.temp = kTempDefault;
++        job.scheme = scheme;
++        job.minIv = kControlMinIntervalMs;
+         mPendingJob = job;
+         mPendingStageIdx = -1;
+         mPendingJobValid = true;
+@@ -818,7 +824,6 @@ struct EinkEpdSink::Impl {
+             mode = loadMode(mode, &cfg, &modePath);
+             if (cfg.scheme != currentScheme) {
+                 currentScheme = cfg.scheme;
+-                mWantedScheme.store(currentScheme, std::memory_order_release);
+                 if (logEnabled()) ALOGI("scheme=%u", currentScheme);
+             }
+             if (cfg.gamma != mGamma || cfg.contrast != mContrast) {
+@@ -850,7 +855,7 @@ struct EinkEpdSink::Impl {
+             char cmd[32];
+             long cn = readConfig("command", cmd, sizeof(cmd), &cmdPath);
+             if (cn > 0 && (cmd[0] == 'c' || cmd[0] == 'r')) {
+-                if (tryPushControl()) {
++                if (tryPushControl(cfg.scheme)) {
+                     writeSmall(cmdPath.c_str(), "done\n");
+                     dirtyUpdates = 0;
+                     lastCleanupMs = now;
+@@ -868,7 +873,7 @@ struct EinkEpdSink::Impl {
+                 const bool force = dirtyUpdates >= forceLimit;
+                 if ((now - lastChangeMs >= quiet && now - lastCleanupMs >= kCleanupMinIntervalMs) ||
+                     (force && now - lastCleanupMs >= kCleanupMinIntervalMs)) {
+-                    if (tryPushControl()) {
++                    if (tryPushControl(cfg.scheme)) {
+                         dirtyUpdates = 0;
+                         lastCleanupMs = now;
+                         if (logEnabled()) {
+@@ -929,13 +934,12 @@ struct EinkEpdSink::Impl {
+                 findRects(luma, grid, rects, 1);
+                 job.nr = 1;
+                 job.rects[0] = full;
+-                job.wave[0] = cfg.waveOverride >= 0 ? static_cast<u32>(cfg.waveOverride)
+-                        : (mode == kModeA2)        ? kWaveAnim
+-                                                   : kWaveGc16;
+-                job.umode[0] = (mode == kModeA2 || cfg.waveOverride >= 0) ? kUpdatePartial
+-                                                                          : kUpdateFull;
++                // Establish a clean baseline; fast partial updates follow.
++                job.wave[0] = cfg.waveOverride >= 0 ? static_cast<u32>(cfg.waveOverride) : kWaveGc16;
++                job.umode[0] = cfg.waveOverride >= 0 ? kUpdatePartial : kUpdateFull;
+                 job.flags[0] = cfg.flagsOverride ? cfg.flagsOverride : kFlagDither;
+                 job.temp = cfg.tempOverride;
++                job.scheme = cfg.scheme;
+                 job.minIv = 0;
+                 job.copyFull = true;
+                 havePrev = true;
+@@ -950,7 +954,12 @@ struct EinkEpdSink::Impl {
+                 if (nr > 0) {
+                     didUpdate = true;
+                     job.temp = cfg.tempOverride;
+-                    job.minIv = mode == kModeQuality ? 80 : 0;
++                    job.minIv = mode == kModeQuality ? 80
++                            : mode == kModeA2        ? kA2MinIntervalMs
++                                                     : 0;
++                    // a2 uses the stock async scribble path: 0x700c returns
++                    // immediately and the EPDC worker consumes the queue.
++                    job.scheme = mode == kModeA2 ? kSchemeScribble : cfg.scheme;
+                     if (mode == kModeQuality) {
+                         Rect full{0, 0, kWidth, kHeight};
+                         convertRect(luma, stage, full, useDither);
+@@ -985,6 +994,9 @@ struct EinkEpdSink::Impl {
+                             } else if (mode == kModeXmode) {
+                                 job.wave[i] = kWaveXmode;
+                                 job.flags[i] = kFlagDither;
++                            } else if (mode == kModeA2) {
++                                job.wave[i] = kWaveDu;
++                                job.flags[i] = kFlagDither;
+                             } else {
+                                 job.wave[i] = kWaveAnim;
+                                 job.flags[i] = kFlagDither;
+@@ -1070,7 +1082,14 @@ struct EinkEpdSink::Impl {
+ 
+     void ioctlLoop() {
+         ensureMiscDir();
+-        mEbcFd = open("/dev/ebc", O_RDWR | O_CLOEXEC);
++        // The first frame is composed long before boot_completed, when init
++        // chmods /dev/ebc 0666. Wait for the node to become usable instead of
++        // dying silently and leaving the panel frozen for the whole boot.
++        for (int i = 0; i < 600 && !mStop; i++) {
++            mEbcFd = open("/dev/ebc", O_RDWR | O_CLOEXEC);
++            if (mEbcFd >= 0) break;
++            sleepMs(100);
++        }
+         if (mEbcFd < 0) {
+             ALOGE("open /dev/ebc failed: %s", strerror(errno));
+             return;
+@@ -1084,12 +1103,8 @@ struct EinkEpdSink::Impl {
+             mEbcFd = -1;
+             return;
+         }
+-        u32 appliedScheme = kSchemeNormal;
+-        {
+-            u32 s = appliedScheme;
+-            const int r = ioctl(mEbcFd, 0x7006, &s);
+-            if (logEnabled()) ALOGI("0x7006 scheme=%u ret=%d", s, r);
+-        }
++        // Unknown until the first job applies its scheme.
++        u32 appliedScheme = 0xffffffffu;
+ 
+         long lastUpdateMs = 0;
+         for (;;) {
+@@ -1106,12 +1121,11 @@ struct EinkEpdSink::Impl {
+             }
+             mCv.notify_all();
+ 
+-            const u32 wantScheme = mWantedScheme.load(std::memory_order_acquire);
+-            if (wantScheme != appliedScheme) {
+-                u32 s = wantScheme;
++            if (job.scheme != appliedScheme) {
++                u32 s = job.scheme;
+                 const int r = ioctl(mEbcFd, 0x7006, &s);
+                 if (logEnabled()) ALOGI("0x7006 scheme=%u ret=%d", s, r);
+-                appliedScheme = wantScheme;
++                if (r == 0) appliedScheme = job.scheme;
+             }
+ 
+             const bool log = logEnabled();
+@@ -1136,16 +1150,16 @@ struct EinkEpdSink::Impl {
+                 mCv.notify_all();
+             }
+ 
++            if (job.minIv > 0) {
++                const long wait = lastUpdateMs + job.minIv - nowMs();
++                if (wait > 0) sleepMs(wait);
++            }
+             if (job.kind == kJOBControl) {
+                 if (log) ALOGI("cleanup submit");
+                 submitUpdate(job.rects[0], job.wave[0], job.umode[0], job.flags[0], job.temp, 0, 0,
+                              0, log);
+                 lastUpdateMs = nowMs();
+             } else if (job.kind == kJOBFrame) {
+-                if (job.minIv > 0) {
+-                    const long wait = lastUpdateMs + job.minIv - nowMs();
+-                    if (wait > 0) sleepMs(wait);
+-                }
+                 for (int i = 0; i < job.nr; i++) {
+                     submitUpdate(job.rects[i], job.wave[i], job.umode[i], job.flags[i], job.temp,
+                                  0, i == 0 ? job.convMs : 0, i == 0 ? cpyMs : 0, log);
+-- 
+2.56.1
+

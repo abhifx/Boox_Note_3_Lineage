@@ -1,0 +1,444 @@
+
+ ### APPLYING TREBLEDROID PATCHES ###
+
+| platform_bionic ###
+Applying: Disable vndklite handling
+Applying: Add new mechanism to fake vendor props on a per-process basis
+
+| platform_bootable_recovery ###
+Applying: Don't reboot if we couldn't get bootctrl
+
+| platform_build ###
+Applying: Remove init.vndk-nodef.rc
+Applying: build: Remove llkd
+Applying: Include vndk v28 sepolicy support
+
+| platform_external_selinux ###
+Applying: Increase default log_level to get actual selinux error in kmsg
+Applying: Revert "libsepol: Make an unknown permission an error in CIL"
+Applying: Workaround device/phh/treble conflict with SELinux policy
+Applying: Allow /devices/virtual/block/ genfscon conflict (seen on Xiaomi Mi 9)
+Applying: if service is "rcs", accept conflict. Seen on Moto E5
+Applying: Allow mismatches of exfat genfscon
+Applying: Fix boot on Moto devices using unknown class
+Applying: Improve SELinux policy workaround on device/phh/treble conflict to exit with SEPOL_OK instead of SEPOL_EEXIST
+Applying: Allow /sys/vm/watermark_scale_factor conflict -- seen on Freebox Player Pop
+Applying: Allow conflict on fuseblk
+Applying: Fix conflicting sepolicy for compaction_proactiveness on Galaxy A12s
+Applying: Fix secilc on Moto One Action
+
+| platform_frameworks_av ###
+Applying: APM: Restore S, R and Q behavior respectively for telephony audio
+Applying: Fix BT in-call on CAF devices
+Applying: Add (partial, cam id is hardcoded) support for Asus ZF6 motor camera
+Applying: APM: Optionally force-load audio policy for system-side bt audio HAL
+Applying: APM: Remove A2DP audio ports from the primary HAL
+Applying: audiopolicy: try again with trimmed audio port name if not found
+Applying: camera: Implement property to override default camera
+Applying: There are three SCO devices. Fallback from one to the others if needed
+Applying: Add persist.sys.phh.samsung.camera_ids property to access hidden Samsung cameras
+Applying: Add a property to force camera timestamp source
+Applying: FIH devices: Fix "Earpiece" audio output
+Applying: No longer make re-assigning legacy audio groups fatal. Mi9 declares AUDIO_STREAM_PATCH and AUDIO_STREAM_REROUTING which is defined by framework too
+Applying: Make camera IDs filter-out optional
+Applying: Support Samsung R multi-cams
+Applying: Not all sources in a route are valid. Dont ignore the whole route because of one broken source
+Applying: Use a fake volume policy when none has been found
+Applying: Add a prop to change Samsung flash strength
+Applying: voip: Fix high pitched voice on Qualcomm devices
+Applying: audiopolicy: Fix broken mic while video recording on some Exynos devices
+Applying: Add a prop to disable AUDIO_OUTPUT_FLAG_FAST from audio policies, when CPU can't really handle that kind of load
+Applying: Add a prop to fix echo on incoming or outgoing calls
+Applying: Include Samsung AIDL camera ids
+Applying: Allow using camera modes declared in Samsung proprietary values
+Applying: Tell Unihertz/Agold we are not a GSI. Fixes aux cam on Jelly Max
+Applying: Revert "Remove framework support for audio HIDL HAL V5"
+
+| platform_frameworks_base ###
+Applying: Disable vendor mismatch warning
+Applying: Fallback to stupid autobrightness if brightness values are broken
+Applying: Fix env empty string - ANDROID_STORAGE
+Applying: Don't crash if there is IR HAL is not declared
+Applying: Implement a persistent property to override the default primary camera (0)
+Applying: Re-order services so that it works even without qtaguid
+Applying: Support samsung Pie and Q light hal
+Applying: Add support for samsung touch, physical and hover proximity sensor as fallback to real proximity sensor
+Applying: Always allow overriding the number of work profiles
+Applying: HOME deserves to wake-up devices just as well as back and menu
+Applying: Some devices have proximity sensor reporting NaN as max range for some reason. Make them behave standard way by setting 5 cm
+Applying: Fix brightness range not being complete on Samsung devices
+Applying: Re-implement fnmatch-like behaviour for RRO java-side
+Applying: Revert "Remove unused SystemProperties.set"
+Applying: TelephonyManager: bring back getNetworkClass()
+Applying: TelephonyManager: add API annotations for setTelephonyProperty
+Applying: Automatically detect pick up sensor, so that an overlay is required for the sole purpose of enabling pulse doze on pick up sensor
+Applying: Catch broken mainBuiltInDisplayCutoutRectApproximation
+Applying: backlight: Fix backlight control on Galaxy S9(+)
+Applying: Allow disabling of fingerprint cleanups, needed on some Realme devices that cant enumerate
+Applying: Dynamically resize boot animation to match screen size
+Applying: Revert "Remove more FDE methods from StorageManager"
+Applying: Set old fingerprint sensors to security "strong"
+Applying: Call Samsung's ISehSysInputDev to report screen state to touchscreen driver
+Applying: Try catch around constrainNitsAndBacklightArrays, and falls back to dumb curve. It crashes on Xperia 1 IV.
+Applying: Add Mediatek power hints on touch
+Applying: Detect Moto dynamic hardware feature
+Applying: Restore getSimStateForSlotIndex in SubscriptionManager
+Applying: Add runWithCleanCallingIdentity variant with both executor and return value
+Applying: Catch NPE in SystemUI
+Applying: Once we integrate Samsung Power hal in libpowermanager, libpowermanager and its deps require linking against vendor.samsung.hardware.miscpower@2.0
+Applying: FOD support for Asus, Samsung recent Xiaomi and RedMagic 8 devices
+Applying: Fix brightness slider curve for some devices
+Applying: Ignore cgroup creation errors
+Applying: Samsung tablets use SW_MACHINE_COVER rather than SW_LID
+Applying: Add a prop to use linear backlight control
+Applying: Add support for Samsung full brightness on their AIDL HAL
+Applying: Add Samsung sysinput
+Applying: Bunch of FOD stuff -- commonize refreshing the services, start supporting AIDL Samsung
+Applying: Some Samsung devices use SW_FLIP 0x15 rather than SW_MACHINE_COVER 0x10, so use that
+Applying: Include vendor.samsung.hardware.radio.network-V1-java in base libs, will be used by f/o/telephony
+Applying: Include vendor.samsung.hardware.radio-V2.2-java HIDL in base libs, will be used by f/o/telephony
+Applying: Don't crash system_server if we fail to parse dynamic udfps position
+Applying: Add a prop to disable animation in for sysui media carousel
+Applying: Allow APKs of a certain signature to install/work like platform-signed
+Applying: Add support for treating virtual biometric sensors as real ones
+Applying: HintManagerService: Generate dummy mSupportInfo for non power AIDL devices
+Applying: Not all kernel support splicing pipes (or is it sockets?), so gracefully fallback to dumb userspace copy when splice() fails
+
+| platform_frameworks_native ###
+Applying: On Samsung, we need to send a hack-message to HAL to get all Sensors
+Applying: Matching an input with a display uses uniqueId
+Applying: unshared_oob didn't exist in O/P, so detect its supported based on vndk version
+Applying: Remove Samsung system permission on sensors
+Applying: Mark accelerometer input as sensor exclusively if there are ABS axis
+Applying: MIUI13 devices hide their vibrator HAL behind non-default name: "vibratorfeature"
+Applying: powermanager: Add support Samsung miscpower HAL
+Applying: FOD support for Samsung and Asus
+Applying: Add MTK GED KPI support to fix broken Mediatek gpufreq
+Applying: Fix loading unnamed GLES
+Applying: Increase SW_MAX *= 4
+Applying: Disable gpuservice on old BPF-less kernel
+Applying: SurfaceFlinger: Disable SF HWC backpressure
+Applying: Fix touch on Meizu 21 / Note
+Applying: Fix touch on MEIZU 21 Pro (#1)
+Applying: Revert "Remove dead code from LayerFE"
+
+| platform_frameworks_opt_net_ims ###
+Applying: Pie MTK IMS calls static ImsManager.updateImsServiceConfig(Context,int,boolean). Bring it back
+
+| platform_frameworks_opt_telephony ###
+Applying: SubscriptionController: Do not override default calling account from third-party apps
+Applying: Telephony: Don not call onUssdRelease for Huawei RIL
+Applying: Fix baseband being too long to fit into a 91 chars property, preventing telephony subsystem from starting
+Applying: Fix NPE with 1.0 and 1.1 CardStatus
+Applying: When logging UiccSlot, ignore error if we cant print IccIds
+Applying: Initialize Samsung AIDL ISehRadioNetwork. Fixes 5G on S24
+Applying: Initialize Samsung HIDL ISehRadio. Fixes 5G on S20 Ultra
+Applying: When reading SMSC, ignore invalid SMSC
+Applying: Samsung SMSC: When we receive those weird SMSC, actually parse it because even in 2025 we still need SMSC for some carriers
+Applying: Allow for SMSC patching to be configurable
+
+| platform_hardware_interfaces ###
+Applying: Add a vendor800 command, to be able to call vendor-specific hwc functions
+Applying: Fix light sensor crash on Xiaomi 13
+Applying: Fix crash on Samsung S23 using stock properties, because of sensor reporting vec3 instead of scalar. Likely the device orientation sensor
+
+| platform_packages_apps_Settings ###
+Applying: Act as usb device when there is no hal, but we believe we are a device
+Applying: Ignore cancelled fingerprint events, they are expected, plus add more fingerprint enroll logs
+Applying: Revert "[Wi-Fi] Remove 'Do not validate' option in CA certificate spinner"
+Applying: Revert "[Wi-Fi] Check if domain field is not empty when users choose a ca certificate"
+
+| platform_packages_modules_Bluetooth ###
+Applying: audio_hal_interface: Optionally use sysbta HAL
+Applying: Don't crash on status:UNSUPPORTED_REMOTE_OR_LMP_FEATURE
+Applying: Add option to change eSCO Transport Unit Size
+Applying: Don't abort when failing to get real-time priority
+Applying: On Samsung devices, we need to tell Audio HAL if we're running narrow band or wide band
+Applying: Add properties to disable some features/commands/states that the ble chip declared but doesnt actually support
+Applying: Add a property to cap declared le vendor version. Found needed on unisoc
+Applying: gd: hci: Ignore command READ_REMOTE_VERSION_INFORMATION result if it doesn't in command_queue_
+
+| platform_packages_modules_Connectivity ###
+Applying: Allow failing to load bpf programs, for BPF-less devices
+Applying: Support non-working BPF maps on old BPF-less kernel
+Applying: Bring back traffic indicators for legacy devices
+Applying: Revert "drop support for V gsi on pixel 5 R base kernel"
+Applying: netd: Remove <4.14 kernel restrictions
+Applying: More bpf errors ignore -- there are some 4.14 without the bpf jit file
+Applying: Revert "netdupdatable: add back abort() on init() fail"
+Applying: Additional bpf prevent-crash
+Applying: Some additional handling of bpf-less device
+
+| platform_packages_modules_DeviceLock ###
+Applying: Don't crash when we get no DeviceLockManager
+
+| platform_packages_modules_DnsResolver ###
+Applying: Dont abort if the DnsHelper failed to init on BPF-less kernel
+
+| platform_packages_modules_vndk ###
+Applying: Revert "Removing vndk apex v29"
+Applying: Revert "Remove VNDK v28"
+
+| platform_packages_modules_Wifi ###
+Applying: Add persist.sys.phh.wifi_disable_sae property to disable WPA2=>WPA3 upgrades
+
+| platform_prebuilts_vndk_v29 ###
+Applying: Add android.hardware.audio.common-util; android.hardware.audio.common@5.0-util; libeffectsconfig. That is for Pixel 1, they are lite vndk lite
+
+| platform_system_apex ###
+Applying: Disable O_DIRECT for old kernels
+
+| platform_system_bpf ###
+Applying: Support no-bpf usecase
+Applying: Prepare for the future: making bpfloader.rs fails all non-panic
+
+| platform_system_core ###
+Applying: Let system override ro.apex.updatable
+Applying: Don't abandon creating property tree if there is a conflict, and hope for the best
+Applying: init: Do not start console service when debuggable
+Applying: Panic into recovery rather than bootloader
+Applying: Detect allowed sdcard options based on vndk
+Applying: Ugly but secure: Set /dev/uinput as 0666 to fix fingerprint sensor on some devices
+Applying: Revert "Set /system/xbin permissions to 750."
+Applying: Add my own OTA mechanism going over /data
+Applying: fs_mgr: Keep allowing encryptable fstab flag
+Applying: FDE is dead. Fallback FDE to no encryption, and FDE+FBE to FBE
+Applying: Let system override adb/secure props, so we dont get stuck in ro.adb.secure=1 vendors
+Applying: Allow apex on > 5.0 kernels. This is needed because on Pixels, camera HAL are exclusively in vendor apex
+Applying: watchdogd: Support pinging two watchdogs
+Applying: healthd : offline charger fix screen off 3/3
+Applying: Disable quotas on legacy devices with encryption disabled
+Applying: Add /vendor/firmware_mnt. Moto Razr 2019 look for firmwares (modem, sensors, ...) there
+Applying: Ignore dm-verity setup issues
+Applying: Fix support for devices without cgroupv2 support
+Applying: Disable project_quota on old devices but new enough to have encryption (they do keep quota support)
+Applying: fix: Nubia 6 series custom rc action prop validation
+Applying: HACK: Ignore errors when setting fscrypt directory. Some devices fail to set it on first boot, but is happy later (?!?)
+Applying: Keep our own version of ro.logd.kernel. We do want logcat -b kernel, unlike what OEM set from their vendor
+Applying: Keep capex when there are vendor apexes
+Applying: When setting ro.apex.updatable, actually set the value
+Applying: If AVB fails, ignore/disable AVB
+Applying: Flattened apexes no longer exist, we'll deal with it another way
+Applying: Revert "libfiemap: Disable loop mapping code."
+
+| platform_system_extras ###
+Applying: libfscrypt: Bail out if we can't open directory
+
+| platform_system_linkerconfig ###
+Applying: Disable vndklite handling
+
+| platform_system_netd ###
+Applying: Huawei Kirin 960:: accept broken rpfilter match
+Applying: Don't fail on FTP conntracking failing
+Applying: Support no-bpf usecase
+Applying: Don't abort in case of cgroup/bpf setup fail, since some devices dont have BPF
+
+| platform_system_sepolicy ###
+Applying: Revert "Remove 28.0 compat support"
+Applying: Fix sepolicy for kernel < 5.10 that doesn't support bpf file context (#1)
+
+| platform_system_vold ###
+Applying: Allow deletion of symlink
+Applying: Failing to create facedata shouldn't be fatal
+Applying: Don't unmount rw-system.sh binds
+Applying: Exfat can be mounted with "exfat" kernel fs driver, or "sdfat" or "texfat" (Samsung and Sony variants)
+Applying: Every voldmanaged storage is adoptable
+
+ ### APPLYING TREBLEDROID STAGING PATCHES ###
+
+| platform_bionic ###
+Applying: epoll_pwait2: fall back to epoll_pwait on kernels < 5.11
+Applying: make property area init failures non-fatal for old vendors
+Applying: bionic: tolerate MADV_WIPEONFORK failure on pre-4.14 kernels
+
+| platform_build ###
+Applying: Skip mounting /my_manifest on GSIs
+Applying: Disable Cuttlefish-only aosp_shared_system_image module
+
+| platform_device_phh_treble ###
+Applying: Fix MTK sepolicy errors noticed in logcat
+error: patch failed: rw-system.sh:1249
+error: rw-system.sh: patch does not apply
+### FAILED APPLYING: /mnt/build/note3-a16/LineageOS_gsi/patches/trebledroid-staging/platform_device_phh_treble/0002-guard-goodix-sysfs-write-behind-existence-check.patch 
+Applying: Oplus/OPPO Udfps Fix
+Applying: Mount tmpfs on /metadata for devices without a metadata partition
+Applying: allow samsung touch input HAL to read system properties
+Applying: allow health HAL to access vendor-defined sysfs_battery nodes
+Applying: allow system_server to read phhsu_daemon_tmpfs bind mounts
+Applying: allow qseecomd to access gatekeeper data on samsung devices
+Applying: vndk: remove lcd_density surfaceflinger restart
+Applying: allow USB HAL to read system properties on samsung exynos devices
+Applying: recover USB gadget when UDC fails to bind during boot
+Applying: fix VNDK version detection and guard all vndk comparisons
+Applying: Add safe lmkd defaults and heap floor for GSI builds
+Applying: Disable restricted networking mode on BPF-less devices
+Applying: base: disable C2 input surface by default for GSI
+Applying: guard no_present_or_validate behind vndk presence check
+Applying: label MTK LED sysfs nodes and grant light HAL access
+Applying: allow system_server to access samsung touch sysfs on wake
+Applying: allow vendor domains to read system and default properties
+Applying: disable no_vsyncs_on_screen_off for GSI display compatibility
+Applying: Disable FUSE BPF on devices whose kernels lack fuse-bpf support
+Applying: Block OPPO/Realme root detection reboot on GSI boot
+Applying: phh-on-boot: restart fingerprint HAL after USB gadget recovery
+Applying: rw-system: disable OPPO touch firmware update on MT6771 to prevent kernel panic
+
+| platform_external_selinux ###
+Applying: broaden /sys/vm/ genfscon bypass to cover all subpaths
+Applying: libsepol: skip xperms entries when writing policy below version 30
+
+| platform_frameworks_av ###
+Applying: CameraParameters: don't segfault on NULL key or value
+Applying: libstagefright: Free buffers on observer died
+Applying: Camera: Add support for manual 3A.
+Applying: MediaProfiles: fall back to defaults when XML file cannot be opened
+
+| platform_frameworks_base ###
+Applying: Prefer HIDL when AIDL fingerprint sensor is "virtual"
+Applying: Allow a prop to override DOZE_SUSPEND to DOZE for AoD if device doesnt support DOZE_SUSPEND
+Applying: power: auto-suppress unsupported vendor HAL power modes
+Applying: Add system property overrides for status bar and corner geometry
+Applying: Catch NoSuchElementException in Watchdog HIDL lookup
+Applying: TelephonyManager: add prop to force SIM slot count
+Applying: NetworkRegistrationInfo: conditionally force LTE carrier aggregation
+Applying: SettingsProvider: Fix NPE in SSAID migration on legacy vendor partitions
+Applying: add performance activity animation override for low-end MTK devices
+Applying: fall back to sysfs touch poke when samsung sysinput HAL is missing
+Applying: power: deduplicate redundant setPowerMode calls to vendor HAL
+Applying: deviceidle: auto-disable AnyMotionDetector on MTK devices
+Applying: EuiccManager: force-enable when eUICC slots are forced via prop
+Applying: voiceinteraction: disable assistant screenshot on kernels below 4.14
+
+| platform_frameworks_native ###
+Applying: power: read blocked_power_modes property in PowerAdvisor
+Applying: SurfaceFlinger: Restore mPropagateBackpressure for HWC backpressure control
+Applying: Stall GpuWork on kernels without gpu_work_period tracepoint
+Applying: SurfaceFlinger: defer display mode changes until boot is finished
+Applying: SurfaceFlinger: add treble app toggles for latch unsignaled and backpressure
+Applying: fix display power-on for vendor HWCs with stale bootloader state
+Applying: BLASTBufferQueue: avoid recursive mMutex during initialize
+
+| platform_frameworks_opt_net_ims ###
+Applying: ImsCall: Auto-detect and correct inverted hold/resume callbacks
+
+| platform_frameworks_opt_telephony ###
+Applying: Reintroduce TelephonyMetrics stub for MediaTek IMS compatibility
+Applying: UiccSlot: force eUICC detection and EuiccCard creation for non-standard eSIM
+
+| platform_hardware_interfaces ###
+Applying: Add HIDL vibrator 1.0 interface for legacy vendor HAL compatibility
+Applying: compatibility_matrices: restore old kernel config entries
+Applying: Add HIDL Boot HAL 1.1 fallback support for legacy vendor devices
+
+| platform_kernel_configs ###
+Applying: Restore old kernel configs and lower version requirements for GSI
+
+| platform_packages_modules_Connectivity ###
+Applying: NetBpfLoad: Relax all kernel version and capability checks for GSI
+Applying: ClatCoordinator: make CLAT permission checks non-fatal for GSI
+Applying: BpfHandler and BpfNetMaps: convert fatal errors to non-fatal for GSI
+Applying: treat non-optional BPF program load failures as non-fatal for GSI
+Applying: tethering: default to modern DNS resolver instead of dnsmasq
+
+| platform_packages_modules_vndk ###
+Applying: Revert "Removing vndk apex v30"
+
+| platform_system_bpf ###
+Applying: bpfloader: relax kernel version gates and fatal errors for GSI
+
+| platform_system_core ###
+Applying: Restore old kernel support in init and libprocessgroup
+Applying: libprocessgroup: fall back to v1 memcg for lmkd compatibility on GSI
+Applying: init: tolerate EROFS on restorecon of /system/bin/init
+Applying: init: cap SELinux policy version on pre-4.9 kernels to avoid xperms rejection
+Applying: init: strip xperms CIL rules and extend detection to kernels <5.4
+Applying: init: fix CIL xperms keyword matching in StripXpermsCil
+Applying: libprocessgroup: tolerate ENOENT on cgroup.procs write
+
+| platform_system_extras ###
+Applying: bootctl: add BOOTCTL_V1_1 to version string mapping
+
+| platform_system_memory_lmkd ###
+Applying: Auto-promote to new kill strategy on cgroup v2
+
+| platform_system_netd ###
+Applying: fix iptables COMMIT#PING parse error in tethering CT helper rules
+Applying: make dnsmasq communication failures non-fatal for tethering
+
+| platform_system_sepolicy ###
+Applying: Allow fingerprint HAL to read serialno_prop
+Applying: sepolicy: ship plat_sepolicy_genfs_202404.cil for legacy vendor partitions
+
+| platform_system_vold ###
+Applying: vold: use sdcardfs as fallback when FUSE BPF is unavailable
+
+| treble_app ###
+Applying: Rework securize and remove remote control toggle
+Applying: Move treble app to system menu
+Applying: fix(treble_app): invert stroke colors on icons
+Applying: Add hardware and display toggles
+Applying: Add status bar and QS padding options
+Applying: add SurfaceFlinger latch unsignaled and backpressure toggles
+Applying: add activity animation performance override toggle
+Applying: add prefer hardware codecs toggle
+Applying: Catch IMS download failures instead of crashing the app
+
+| vendor_lptools ###
+Applying: Update fs_mgr_get_super_partition_name calls for current API
+
+| vendor_magisk ###
+Applying: Define __BIONIC_ALIGN if missing
+
+ ### APPLYING PERSONAL PATCHES ###
+
+| device_phh_treble ###
+Applying: Revert "treble : add pixel charger 2/3"
+Applying: lineage: use own config and targets
+Applying: securize: rework to property-based toggle with GSI fingerprint tracking
+Applying: remove stale property overrides from rw-system.sh and base.mk
+Applying: base: providing a choice of additional vndk to build image with ext4
+Applying: Add own product prop
+Applying: base: Remove non-existent healthd and vr_hwc modules
+Applying: overlay: Add min/max refresh rate and tweak UI
+Applying: device: Add TARGET_SYSTEM_PROP to lineage.mk
+Applying: bugfix_PIN_setup_Pixel_devices
+
+| packages_apps_Messaging ###
+Applying: Messaging: Add "Mark as read" quick action for message notifications
+Applying: Properly set conversation as read
+
+| platform_build ###
+Applying: Dont-handle-apns
+Applying: build-Prefer-Etar-over-Calendar
+Applying: Allow the GSI tree to handle device properties independently
+Applying: Allow the generic_arm64 target to copy any ELF files
+
+| platform_external_selinux ###
+Applying: Allow conflict on iso9660 and udf
+
+| platform_frameworks_base ###
+Applying: Disable Bluetooth by default
+
+| platform_hardware_oplus ###
+Applying: fingerprint: Disable headers
+
+| platform_packages_apps_Settings ###
+Applying: Hide OEM unlocking toggle from Developer Options
+
+| platform_packages_modules_adb ###
+Applying: Always read ro.adb.secure to determine auth requirement
+
+| platform_packages_modules_Connectivity ###
+Applying: net: Gracefully fallback when eBPF firewall/maps are unavailable
+
+| platform_system_sepolicy ###
+Applying: allow TrebleDroid permissive domains in user builds
+Applying: sepolicy: allow crash_dump to ptrace init for GSI tombstone capture
+Applying: Always compile sepolicy as userdebug variant for GSI compat
+
+| platform_vendor_hardware_overlay ###
+Applying: Replace prebuilt TrebleApp with modified app in treble_app
+
+| platform_vendor_lineage ###
+Applying: Add more types to build
+Applying: config: Log privapp-permissions whitelist violations

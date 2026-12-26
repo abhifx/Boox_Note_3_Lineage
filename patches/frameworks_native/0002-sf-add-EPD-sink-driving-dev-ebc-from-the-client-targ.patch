@@ -1,0 +1,1378 @@
+From ad4d5c9396d0b7c4949a78cf60c9d5ccbfc0bb60 Mon Sep 17 00:00:00 2001
+From: note3-build <note3-build@localhost>
+Date: Wed, 23 Dec 2026 11:33:23 +0530
+Subject: [PATCH 2/3] sf: add EPD sink driving /dev/ebc from the client target
+
+Instead of letting HWC device-compose and having a userspace shim grab a
+screenshot afterwards, force client composition for the physical display
+and feed the resulting client target straight to the Note 3 EPD.
+
+The sink keeps three threads: a capture thread locks the submitted
+GraphicBuffer after its ready fence, computes luma into a 3-slot ring; a
+producer thread hashes 64x64 luma tiles, merges changed tiles into
+rects, applies the stock dither/gamma LUTs and posts a single
+latest-pending job; an ioctl thread owns /dev/ebc, copies the changed
+rects into the mmap and issues the update ioctl. Full GC16 cleanup runs
+after the screen goes quiet. Modes (quality/balanced/fast/a2/regal/du/
+xmode), flags, wave, temperature, scheme, dither and gamma/contrast are
+read from /data/misc/note3-eink/* with the legacy Ink Center path as a
+fallback.
+
+Gated by debug.sf.eink_sink (default off); debug.sf.eink_sink.log and
+debug.sf.eink_sink.dump aid bring-up.
+
+Change-Id: Ic145cc421190f42a8015f2d04f261eceaacdc0ce
+---
+ .../CompositionEngine/Android.bp              |    1 +
+ .../include/compositionengine/EinkEpdSink.h   |   54 +
+ .../impl/GpuCompositionResult.h               |    4 +
+ .../CompositionEngine/src/EinkEpdSink.cpp     | 1187 +++++++++++++++++
+ .../CompositionEngine/src/Output.cpp          |   22 +-
+ 5 files changed, 1267 insertions(+), 1 deletion(-)
+ create mode 100644 services/surfaceflinger/CompositionEngine/include/compositionengine/EinkEpdSink.h
+ create mode 100644 services/surfaceflinger/CompositionEngine/src/EinkEpdSink.cpp
+
+diff --git a/services/surfaceflinger/CompositionEngine/Android.bp b/services/surfaceflinger/CompositionEngine/Android.bp
+index 5d0c8ed..d38ca3b 100644
+--- a/services/surfaceflinger/CompositionEngine/Android.bp
++++ b/services/surfaceflinger/CompositionEngine/Android.bp
+@@ -77,6 +77,7 @@ filegroup {
+         "src/DisplayColorProfile.cpp",
+         "src/DisplaySurface.cpp",
+         "src/DumpHelpers.cpp",
++        "src/EinkEpdSink.cpp",
+         "src/HwcAsyncWorker.cpp",
+         "src/HwcBufferCache.cpp",
+         "src/LayerFECompositionState.cpp",
+diff --git a/services/surfaceflinger/CompositionEngine/include/compositionengine/EinkEpdSink.h b/services/surfaceflinger/CompositionEngine/include/compositionengine/EinkEpdSink.h
+new file mode 100644
+index 0000000..980dafc
+--- /dev/null
++++ b/services/surfaceflinger/CompositionEngine/include/compositionengine/EinkEpdSink.h
+@@ -0,0 +1,54 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++#include <android-base/unique_fd.h>
++#include <utils/StrongPointer.h>
++
++namespace android {
++
++class GraphicBuffer;
++
++namespace compositionengine {
++
++// In-SurfaceFlinger sink for the ONYX Note 3 EPD (/dev/ebc onyx_epdc_fb).
++// Composes the physical display through the client target (one GPU pass) and
++// converts/diffs/submits the resulting frame to /dev/ebc from worker threads.
++class EinkEpdSink {
++public:
++    static EinkEpdSink& get();
++
++    // debug.sf.eink_sink
++    bool isEnabled() const;
++
++    // Called on the SurfaceFlinger main thread from Output::finishFrame()
++    // before the client target buffer is queued. `fence` is the GPU render
++    // completion fence (may be invalid when there is nothing to wait for).
++    void submitFrame(const sp<GraphicBuffer>& buffer, base::unique_fd fence);
++
++private:
++    struct Impl;
++    EinkEpdSink();
++    ~EinkEpdSink();
++    EinkEpdSink(const EinkEpdSink&) = delete;
++    EinkEpdSink& operator=(const EinkEpdSink&) = delete;
++
++    Impl* mImpl;
++};
++
++} // namespace compositionengine
++} // namespace android
+diff --git a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/GpuCompositionResult.h b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/GpuCompositionResult.h
+index 2b1f50f..7104d68 100644
+--- a/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/GpuCompositionResult.h
++++ b/services/surfaceflinger/CompositionEngine/include/compositionengine/impl/GpuCompositionResult.h
+@@ -29,6 +29,10 @@ struct GpuCompositionResult {
+     // then we want to reuse the buffer instead of dequeuing another buffer.
+     std::shared_ptr<renderengine::ExternalTexture> buffer = nullptr;
+ 
++    // Client target composed in prepareFrameAsync(), kept for the E-ink sink when the
++    // composition strategy prediction succeeds (and `buffer` is therefore not reused).
++    std::shared_ptr<renderengine::ExternalTexture> sinkBuffer = nullptr;
++
+     bool bufferAvailable() const { return buffer != nullptr; };
+ };
+ 
+diff --git a/services/surfaceflinger/CompositionEngine/src/EinkEpdSink.cpp b/services/surfaceflinger/CompositionEngine/src/EinkEpdSink.cpp
+new file mode 100644
+index 0000000..4a63d34
+--- /dev/null
++++ b/services/surfaceflinger/CompositionEngine/src/EinkEpdSink.cpp
+@@ -0,0 +1,1187 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#undef LOG_TAG
++#define LOG_TAG "EinkEpdSink"
++
++#include <compositionengine/EinkEpdSink.h>
++
++#include <android-base/properties.h>
++#include <hardware/gralloc.h>
++#include <log/log.h>
++#include <ui/Fence.h>
++#include <ui/GraphicBuffer.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <chrono>
++#include <climits>
++#include <cmath>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <fcntl.h>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <thread>
++#include <unistd.h>
++#include <vector>
++
++// TODO(b/129481165): remove the #pragma below and fix conversion issues
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wconversion"
++
++namespace android::compositionengine {
++
++namespace {
++
++using u8 = uint8_t;
++using u32 = uint32_t;
++using u64 = uint64_t;
++
++// ONYX Note 3 panel geometry (landscape native framebuffer / /dev/ebc).
++constexpr u32 kWidth = 1872u;
++constexpr u32 kHeight = 1404u;
++constexpr u32 kPixelBytes = 4u;
++constexpr size_t kLumaBytes = static_cast<size_t>(kWidth) * kHeight;
++constexpr size_t kEbcBytes = kLumaBytes * kPixelBytes;
++
++// /dev/ebc protocol (stock Note 3 onyx_epdc_fb, see docs/epd-abi.md).
++struct EbcUpdate {
++    u32 top;
++    u32 left;
++    u32 width;
++    u32 height;
++    u32 waveform_mode;
++    u32 update_mode;
++    u32 update_marker;
++    u32 temperature;
++    u32 flags;
++};
++static_assert(sizeof(EbcUpdate) == 36, "ebc_update ABI");
++
++constexpr u32 kWaveDu = 1u;
++constexpr u32 kWaveGc16 = 2u;
++constexpr u32 kWaveGl16 = 3u;
++constexpr u32 kWaveAnim = 4u;
++constexpr u32 kWaveGld16 = 5u;
++constexpr u32 kWaveXmode = 11u;
++constexpr u32 kWaveAuto = 255u;
++constexpr u32 kUpdatePartial = 0u;
++constexpr u32 kUpdateFull = 1u;
++constexpr u32 kFlagDither = 0x20000u; // selects virt_buf_handwrite mmap source
++
++constexpr u32 kTempDefault = 40u;
++constexpr u32 kSchemeNormal = 1u;
++
++constexpr int kModeQuality = 0;
++constexpr int kModeBalanced = 1;
++constexpr int kModeFast = 2;
++constexpr int kModeA2 = 3;
++constexpr int kModeRegal = 4;
++constexpr int kModeDu = 5;
++constexpr int kModeXmode = 6;
++
++constexpr u32 kTile = 64u;
++constexpr u32 kGridX = (kWidth + kTile - 1u) / kTile;
++constexpr u32 kGridY = (kHeight + kTile - 1u) / kTile;
++constexpr int kMaxRects = 6;
++
++constexpr long kCleanupBalancedQuietMs = 3500;
++constexpr long kCleanupFastQuietMs = 4000;
++constexpr long kCleanupA2QuietMs = 4000;
++constexpr u64 kCleanupForceBalanced = 60;
++constexpr u64 kCleanupForceFast = 80;
++constexpr long kCleanupMinIntervalMs = 1500;
++
++constexpr const char* kAndroidConfigDir =
++        "/data/media/0/Android/data/org.onyx.einkcenter/files";
++constexpr const char* kMiscConfigDir = "/data/misc/note3-eink";
++
++// Exact 14x14 void-and-cluster blue-noise matrix from stock Note 3
++// libsurfaceflinger.so (permutation of 0..195).
++constexpr u8 kStockDither14[14][14] = {
++        {131, 187, 8, 78, 50, 18, 134, 89, 155, 102, 29, 95, 184, 73},
++        {22, 86, 113, 171, 142, 105, 34, 166, 9, 60, 151, 128, 40, 110},
++        {168, 137, 45, 28, 64, 188, 82, 54, 124, 189, 80, 13, 156, 56},
++        {7, 61, 186, 121, 154, 6, 108, 177, 24, 100, 38, 176, 93, 123},
++        {83, 148, 96, 17, 88, 133, 44, 145, 69, 161, 139, 72, 30, 181},
++        {115, 27, 163, 47, 178, 65, 164, 14, 120, 48, 5, 127, 153, 52},
++        {190, 58, 126, 81, 116, 21, 106, 77, 173, 92, 191, 63, 99, 12},
++        {76, 144, 4, 185, 37, 149, 192, 39, 135, 23, 117, 31, 170, 132},
++        {35, 172, 103, 66, 129, 79, 3, 97, 57, 159, 70, 141, 53, 94},
++        {114, 20, 49, 158, 19, 146, 169, 122, 183, 11, 104, 180, 2, 165},
++        {152, 87, 182, 118, 91, 42, 67, 25, 84, 147, 43, 85, 125, 68},
++        {16, 136, 71, 10, 193, 112, 160, 138, 51, 111, 162, 26, 194, 46},
++        {174, 107, 41, 143, 33, 74, 1, 101, 195, 15, 75, 140, 109, 90},
++        {32, 62, 157, 98, 167, 119, 179, 59, 36, 130, 175, 55, 0, 150},
++};
++
++u8 sDither1White[196][256];
++u8 sDither16Gray[196][256];
++std::once_flag sTableOnce;
++
++void initTables() {
++    std::call_once(sTableOnce, [] {
++        for (int d = 0; d < 196; d++) {
++            const u32 thr1 = (static_cast<u32>(d) * 255u) / 196u;
++            const u32 thr17 = (static_cast<u32>(d) * 17u) / 196u;
++            for (int lum = 0; lum < 256; lum++) {
++                sDither1White[d][lum] =
++                        (lum >= 128 ? (255u - static_cast<u32>(lum)) <= thr1
++                                    : static_cast<u32>(lum) > thr1)
++                        ? 1
++                        : 0;
++                u32 q = (static_cast<u32>(lum) * 241u) >> 12;
++                u32 rem = static_cast<u32>(lum) - q * 17u;
++                if (rem > thr17 && q < 15u) q++;
++                sDither16Gray[d][lum] = static_cast<u8>(q * 17u);
++            }
++        }
++    });
++}
++
++long nowMs() {
++    using namespace std::chrono;
++    return duration_cast<std::chrono::milliseconds>(steady_clock::now().time_since_epoch()).count();
++}
++
++void sleepMs(long ms) {
++    if (ms <= 0) return;
++    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
++}
++
++void ensureMiscDir() {
++    if (mkdir(kMiscConfigDir, 0777) == 0) {
++        chmod(kMiscConfigDir, 0777);
++    }
++}
++
++long readSmall(int fd, char* buf, size_t cap) {
++    long n = read(fd, buf, cap - 1);
++    if (n < 0) return -1;
++    buf[n] = 0;
++    return n;
++}
++
++long readFile(const char* path, char* buf, size_t cap) {
++    int fd = open(path, O_RDONLY | O_CLOEXEC);
++    if (fd < 0) return -1;
++    long n = readSmall(fd, buf, cap);
++    close(fd);
++    return n;
++}
++
++int writeSmall(const char* path, const char* text) {
++    int fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
++    if (fd < 0) return -1;
++    long r = write(fd, text, strlen(text));
++    close(fd);
++    return r < 0 ? -1 : 0;
++}
++
++// Reads a control file from the override directory first, then the legacy
++// Onyx/Ink Center path.
++long readConfig(const char* name, char* buf, size_t cap, std::string* usedPath) {
++    char path[256];
++    snprintf(path, sizeof(path), "%s/%s", kMiscConfigDir, name);
++    long n = readFile(path, buf, cap);
++    if (n > 0) {
++        if (usedPath) *usedPath = path;
++        return n;
++    }
++    snprintf(path, sizeof(path), "%s/%s", kAndroidConfigDir, name);
++    n = readFile(path, buf, cap);
++    if (n > 0 && usedPath) *usedPath = path;
++    return n;
++}
++
++int hexDigit(char c) {
++    if (c >= '0' && c <= '9') return c - '0';
++    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++    return -1;
++}
++
++u32 parseHex(const char* s, u32 fallback) {
++    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
++    u32 v = 0;
++    int d, n = 0;
++    while (*s && (d = hexDigit(*s)) >= 0) {
++        v = (v << 4) | static_cast<u32>(d);
++        n++;
++        s++;
++    }
++    return n ? v : fallback;
++}
++
++u32 parseDec(const char* s, u32 fallback) {
++    u32 v = 0;
++    int n = 0;
++    while (*s >= '0' && *s <= '9') {
++        v = v * 10 + static_cast<u32>(*s - '0');
++        n++;
++        s++;
++    }
++    return n ? v : fallback;
++}
++
++u32 parseNum(const char* s, u32 fallback) {
++    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) return parseHex(s, fallback);
++    return parseDec(s, fallback);
++}
++
++const char* modeName(int mode) {
++    switch (mode) {
++        case kModeQuality: return "quality";
++        case kModeBalanced: return "balanced";
++        case kModeFast: return "fast";
++        case kModeA2: return "a2";
++        case kModeRegal: return "regal";
++        case kModeDu: return "du";
++        case kModeXmode: return "xmode";
++        default: return "?";
++    }
++}
++
++struct Rect {
++    u32 left = 0, top = 0, w = 0, h = 0;
++};
++
++struct ModeCfg {
++    u32 flagsOverride = 0;
++    u32 tempOverride = kTempDefault;
++    int waveOverride = -1;
++    u32 scheme = kSchemeNormal;
++    int ditherOverride = -1;
++    int gamma = 100;
++    int contrast = 100;
++};
++
++int loadMode(int current, ModeCfg* cfg, std::string* usedPath) {
++    char buf[128];
++    long n = readConfig("mode", buf, sizeof(buf), usedPath);
++    if (n <= 0) return current;
++    int mode = current;
++    switch (buf[0]) {
++        case 'q': case 'Q': mode = kModeQuality; break;
++        case 'b': case 'B': mode = kModeBalanced; break;
++        case 'f': case 'F': mode = kModeFast; break;
++        case 'a': case 'A': mode = kModeA2; break;
++        case 'r': case 'R': mode = kModeRegal; break;
++        case 'd': case 'D': mode = kModeDu; break;
++        case 'x': case 'X': mode = kModeXmode; break;
++        default: break;
++    }
++    char* p = buf;
++    while (*p && *p != ' ' && *p != '\n' && *p != '\t') p++;
++    for (int tok = 0; tok < 7; tok++) {
++        while (*p == ' ' || *p == '\n' || *p == '\t' || *p == '\r') p++;
++        if (!*p) break;
++        char* start = p;
++        while (*p && *p != ' ' && *p != '\n' && *p != '\t' && *p != '\r') p++;
++        char saved = *p;
++        *p = 0;
++        if (tok == 0) cfg->flagsOverride = parseHex(start, cfg->flagsOverride);
++        else if (tok == 1) cfg->tempOverride = parseNum(start, cfg->tempOverride);
++        else if (tok == 2) {
++            cfg->waveOverride = static_cast<int>(parseNum(start, static_cast<u32>(cfg->waveOverride)));
++        } else if (tok == 3) cfg->scheme = parseNum(start, cfg->scheme);
++        else if (tok == 4) {
++            cfg->ditherOverride =
++                    static_cast<int>(parseNum(start, static_cast<u32>(cfg->ditherOverride)));
++        } else if (tok == 5) cfg->gamma = static_cast<int>(parseNum(start, static_cast<u32>(cfg->gamma)));
++        else if (tok == 6) {
++            cfg->contrast = static_cast<int>(parseNum(start, static_cast<u32>(cfg->contrast)));
++        }
++        *p = saved;
++    }
++    return mode;
++}
++
++u64 hashTileLuma(const u8* luma, u32 x0, u32 y0, u32 x1, u32 y1) {
++    u64 a = 0x9e3779b97f4a7c15ULL;
++    u64 b = 0xbf58476d1ce4e5b9ULL;
++    u64 c = 0x94d049bb133111ebULL;
++    u64 d = 0xd6e8feb86659fd93ULL;
++    const u32 n64 = (x1 - x0) / 8u;
++    for (u32 y = y0; y < y1; y++) {
++        const u64* row =
++                reinterpret_cast<const u64*>(luma + static_cast<size_t>(y) * kWidth + x0);
++        u32 i = 0;
++        for (; i + 4 <= n64; i += 4) {
++            a = ((a << 7) | (a >> 57)) ^ row[i];
++            b = ((b << 11) | (b >> 53)) + row[i + 1];
++            c = ((c << 17) | (c >> 47)) ^ row[i + 2];
++            d = ((d << 23) | (d >> 41)) + row[i + 3];
++        }
++        for (; i < n64; i++) a = ((a << 7) | (a >> 57)) ^ row[i];
++    }
++    u64 h = (a ^ b) + (c ^ d);
++    h ^= h >> 30;
++    h *= 0xbf58476d1ce4e5b9ULL;
++    h ^= h >> 27;
++    return h;
++}
++
++int mergeTiles(const u8* srcGrid, u32 gx, u32 gy, Rect* out, int max) {
++    u8 grid[kGridY * kGridX];
++    memcpy(grid, srcGrid, static_cast<size_t>(gx) * gy);
++    int n = 0;
++    for (;;) {
++        u32 fx = gx, fy = gy;
++        for (u32 ty = 0; ty < gy && fy == gy; ty++) {
++            for (u32 tx = 0; tx < gx; tx++) {
++                if (grid[ty * gx + tx]) {
++                    fx = tx;
++                    fy = ty;
++                    break;
++                }
++            }
++        }
++        if (fy == gy) break;
++        if (n >= max) {
++            u32 minx = fx, maxx = fx, miny = fy, maxy = fy;
++            for (u32 ty = fy; ty < gy; ty++) {
++                for (u32 tx = 0; tx < gx; tx++) {
++                    if (grid[ty * gx + tx]) {
++                        if (tx < minx) minx = tx;
++                        if (tx > maxx) maxx = tx;
++                        if (ty < miny) miny = ty;
++                        if (ty > maxy) maxy = ty;
++                    }
++                }
++            }
++            Rect* last = &out[n - 1];
++            u32 l = minx * kTile, t = miny * kTile;
++            u32 r = (maxx + 1u) * kTile, bo = (maxy + 1u) * kTile;
++            if (r > kWidth) r = kWidth;
++            if (bo > kHeight) bo = kHeight;
++            if (l < last->left) last->left = l;
++            if (t < last->top) last->top = t;
++            if (r > last->left + last->w) last->w = r - last->left;
++            if (bo > last->top + last->h) last->h = bo - last->top;
++            break;
++        }
++        u32 tx1 = fx;
++        while (tx1 + 1u < gx && grid[fy * gx + tx1 + 1u]) tx1++;
++        u32 ty1 = fy;
++        for (;;) {
++            if (ty1 + 1u >= gy) break;
++            bool all = true;
++            for (u32 x = fx; x <= tx1; x++) {
++                if (!grid[(ty1 + 1u) * gx + x]) {
++                    all = false;
++                    break;
++                }
++            }
++            if (!all) break;
++            ty1++;
++        }
++        for (u32 y = fy; y <= ty1; y++)
++            for (u32 x = fx; x <= tx1; x++) grid[y * gx + x] = 0;
++        out[n].left = fx * kTile;
++        out[n].top = fy * kTile;
++        out[n].w = (tx1 + 1u) * kTile - out[n].left;
++        out[n].h = (ty1 + 1u) * kTile - out[n].top;
++        if (out[n].left + out[n].w > kWidth) out[n].w = kWidth - out[n].left;
++        if (out[n].top + out[n].h > kHeight) out[n].h = kHeight - out[n].top;
++        n++;
++    }
++    return n;
++}
++
++void alignRect(Rect* r) {
++    constexpr u32 kAlign = 8u;
++    u32 l = r->left & ~(kAlign - 1u);
++    u32 t = r->top & ~(kAlign - 1u);
++    u32 rt = (r->left + r->w + kAlign - 1u) & ~(kAlign - 1u);
++    u32 b = (r->top + r->h + kAlign - 1u) & ~(kAlign - 1u);
++    if (rt > kWidth) rt = kWidth;
++    if (b > kHeight) b = kHeight;
++    r->left = l;
++    r->top = t;
++    r->w = rt - l;
++    r->h = b - t;
++}
++
++void copyRectToEbc(const u8* src, u8* dst, const Rect& r) {
++    const size_t rowBytes = static_cast<size_t>(r.w) * kPixelBytes;
++    const size_t stride = static_cast<size_t>(kWidth) * kPixelBytes;
++    for (u32 y = r.top; y < r.top + r.h; y++) {
++        const size_t off = static_cast<size_t>(y) * stride + static_cast<size_t>(r.left) * kPixelBytes;
++        memcpy(dst + off, src + off, rowBytes);
++    }
++}
++
++} // namespace
++
++struct EinkEpdSink::Impl {
++    enum class LumaState { Free, Writing, Ready, Processing };
++    enum class StageState { Free, Writing, Pending, Copying };
++    enum JobKind { kJOBFrame = 1, kJOBControl = 2 };
++
++    struct Job {
++        int kind = kJOBFrame;
++        int nr = 0;
++        Rect rects[kMaxRects];
++        u32 wave[kMaxRects] = {};
++        u32 umode[kMaxRects] = {};
++        u32 flags[kMaxRects] = {};
++        u32 temp = kTempDefault;
++        bool copyFull = false;
++        long minIv = 0;
++        long capMs = 0;
++        long convMs = 0;
++    };
++
++    struct LumaSlot {
++        LumaState state = LumaState::Free;
++        u64 seq = 0;
++        long capMs = 0;
++        std::unique_ptr<u8[]> data;
++    };
++
++    struct StageSlot {
++        StageState state = StageState::Free;
++        std::unique_ptr<u8[]> data;
++    };
++
++    std::mutex mMutex;
++    std::condition_variable mCv;
++
++    bool mStarted = false;
++    bool mStop = false;
++
++    // SF thread -> capture thread
++    bool mCaptureBusy = false;
++    bool mHavePendingCapture = false;
++    sp<GraphicBuffer> mPendingBuffer;
++    base::unique_fd mPendingFence;
++
++    // Luma ring (3 x 1872x1404 bytes)
++    LumaSlot mLuma[3];
++    u64 mSeq = 0;
++
++    // EPD staging buffers (2 x 1872x1404x4 bytes)
++    StageSlot mStage[2];
++
++    // Producer -> ioctl thread single pending job.
++    bool mPendingJobValid = false;
++    Job mPendingJob;
++    int mPendingStageIdx = -1;
++
++    std::atomic<u32> mWantedScheme{kSchemeNormal};
++
++    // Producer-owned state
++    u8 mGammaLut[256];
++    int mGamma = 100;
++    int mContrast = 100;
++    u64 mTileHash[kGridY][kGridX];
++    bool mHashesValid = false;
++
++    std::thread mCaptureThread;
++    std::thread mProducerThread;
++    std::thread mIoctlThread;
++
++    // Ioctl thread-owned state
++    int mEbcFd = -1;
++    u8* mEbc = nullptr;
++    u32 mMarker = 0;
++
++    ~Impl() {
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            mStop = true;
++        }
++        mCv.notify_all();
++        if (mCaptureThread.joinable()) mCaptureThread.join();
++        if (mProducerThread.joinable()) mProducerThread.join();
++        if (mIoctlThread.joinable()) mIoctlThread.join();
++    }
++
++    void ensureStarted() {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (mStarted) return;
++        mStarted = true;
++        ensureMiscDir();
++        initTables();
++        for (auto& slot : mLuma) {
++            slot.data.reset(new u8[kLumaBytes]);
++        }
++        for (auto& slot : mStage) {
++            slot.data.reset(new u8[kEbcBytes]);
++        }
++        buildGammaLut(100, 100);
++        mCaptureThread = std::thread(&Impl::captureLoop, this);
++        mProducerThread = std::thread(&Impl::producerLoop, this);
++        mIoctlThread = std::thread(&Impl::ioctlLoop, this);
++    }
++
++    void submit(const sp<GraphicBuffer>& buffer, base::unique_fd fence) {
++        ensureStarted();
++        {
++            std::unique_lock<std::mutex> lock(mMutex);
++            mCv.wait(lock, [&] { return !mCaptureBusy || mStop; });
++            if (mStop) return;
++            mPendingBuffer = buffer;
++            mPendingFence = std::move(fence);
++            mHavePendingCapture = true;
++            mCaptureBusy = true;
++        }
++        mCv.notify_all();
++    }
++
++    void buildGammaLut(int gamma, int contrast) {
++        if (gamma < 0) gamma = 0;
++        if (gamma > 100) gamma = 100;
++        if (contrast < 10) contrast = 10;
++        if (contrast > 300) contrast = 300;
++        const double p = static_cast<double>(100 - gamma) / 100.0;
++        const double g = 1.0 + p * 1.4;
++        for (int i = 0; i < 256; i++) {
++            int v;
++            if (gamma == 100) {
++                v = i;
++            } else {
++                const double x = static_cast<double>(i) / 255.0;
++                double y = std::pow(x, g);
++                const double q = static_cast<double>(static_cast<int>(y * 3.0 + 0.5)) / 3.0;
++                y = y * (1.0 - p * 0.25) + q * (p * 0.25);
++                v = static_cast<int>(y * 255.0 + 0.5);
++            }
++            if (contrast != 100) v = ((v - 128) * contrast) / 100 + 128;
++            if (v < 0) v = 0;
++            if (v > 255) v = 255;
++            mGammaLut[i] = static_cast<u8>(v);
++        }
++        mGamma = gamma;
++        mContrast = contrast;
++    }
++
++    bool captureToLuma(const sp<GraphicBuffer>& buffer, base::unique_fd fenceFd, u8* dst) {
++        if (fenceFd.get() >= 0) {
++            sp<Fence> fence = sp<Fence>::make(std::move(fenceFd));
++            status_t st = fence->wait(2000);
++            if (st != NO_ERROR) {
++                ALOGW("client target fence wait failed: %d", st);
++                return false;
++            }
++        }
++        if (buffer == nullptr) return false;
++        const u32 w = buffer->getWidth();
++        const u32 h = buffer->getHeight();
++        if (w != kWidth || h != kHeight) {
++            static std::atomic<bool> sWarned{false};
++            if (!sWarned.exchange(true)) {
++                ALOGE("unexpected client target size %ux%u (want %ux%u)", w, h, kWidth, kHeight);
++            }
++            return false;
++        }
++        const int32_t fmt = buffer->getPixelFormat();
++        if (fmt != PIXEL_FORMAT_RGBA_8888 && fmt != PIXEL_FORMAT_RGBX_8888) {
++            static std::atomic<bool> sFmtWarned{false};
++            if (!sFmtWarned.exchange(true)) {
++                ALOGE("unexpected client target format %d (want RGBA_8888)", fmt);
++            }
++            return false;
++        }
++        void* raw = nullptr;
++        status_t err = buffer->lock(GRALLOC_USAGE_SW_READ_OFTEN, &raw);
++        u8* vaddr = static_cast<u8*>(raw);
++        if (err != NO_ERROR || vaddr == nullptr) {
++            ALOGW("client target lock failed: %d", err);
++            return false;
++        }
++        const u32 stride = buffer->getStride();
++        if (stride < kWidth) {
++            buffer->unlock();
++            return false;
++        }
++
++        static std::atomic<bool> sDumpDone{false};
++        if (!sDumpDone.load(std::memory_order_relaxed) &&
++            base::GetBoolProperty("debug.sf.eink_sink.dump", false)) {
++            if (!sDumpDone.exchange(true)) {
++                ensureMiscDir();
++                char path[256];
++                snprintf(path, sizeof(path), "%s/frame.raw", kMiscConfigDir);
++                FILE* f = fopen(path, "wb");
++                if (f != nullptr) {
++                    const uint32_t header[4] = {w, h,
++                                                static_cast<uint32_t>(buffer->getPixelFormat()),
++                                                stride};
++                    fwrite(header, sizeof(header), 1, f);
++                    for (u32 y = 0; y < h; y++) {
++                        fwrite(vaddr + static_cast<size_t>(y) * stride * kPixelBytes, 1,
++                               static_cast<size_t>(w) * kPixelBytes, f);
++                    }
++                    fclose(f);
++                    ALOGI("dumped client target %s (%ux%u stride=%u)", path, w, h, stride);
++                } else {
++                    ALOGW("could not open dump path %s", path);
++                }
++            }
++        }
++
++        for (u32 y = 0; y < kHeight; y++) {
++            const u8* src = vaddr + static_cast<size_t>(y) * stride * kPixelBytes;
++            u8* out = dst + static_cast<size_t>(y) * kWidth;
++            for (u32 x = 0; x < kWidth; x++) {
++                const u8* p = src + static_cast<size_t>(x) * kPixelBytes;
++                out[x] = static_cast<u8>((static_cast<u32>(p[0]) * 77u +
++                                          static_cast<u32>(p[1]) * 151u +
++                                          static_cast<u32>(p[2]) * 28u) >>
++                                         8);
++            }
++        }
++        buffer->unlock();
++        return true;
++    }
++
++    void captureLoop() {
++        for (;;) {
++            sp<GraphicBuffer> buffer;
++            base::unique_fd fence;
++            {
++                std::unique_lock<std::mutex> lock(mMutex);
++                mCv.wait(lock, [&] { return mStop || mHavePendingCapture; });
++                if (mStop && !mHavePendingCapture) break;
++                buffer = std::move(mPendingBuffer);
++                fence = std::move(mPendingFence);
++                mHavePendingCapture = false;
++            }
++
++            int slot = -1;
++            {
++                std::lock_guard<std::mutex> lock(mMutex);
++                for (int i = 0; i < 3; i++) {
++                    if (mLuma[i].state == LumaState::Free) {
++                        slot = i;
++                        break;
++                    }
++                }
++                if (slot < 0) {
++                    for (int i = 0; i < 3; i++) {
++                        if (mLuma[i].state == LumaState::Ready) {
++                            if (slot < 0 || mLuma[i].seq < mLuma[slot].seq) slot = i;
++                        }
++                    }
++                }
++                if (slot >= 0) mLuma[slot].state = LumaState::Writing;
++            }
++
++            bool ok = false;
++            long capMs = 0;
++            if (slot >= 0) {
++                const long capStart = nowMs();
++                ok = captureToLuma(buffer, std::move(fence), mLuma[slot].data.get());
++                capMs = nowMs() - capStart;
++            }
++
++            {
++                std::lock_guard<std::mutex> lock(mMutex);
++                if (slot >= 0) {
++                    if (ok) {
++                        mLuma[slot].state = LumaState::Ready;
++                        mLuma[slot].seq = ++mSeq;
++                        mLuma[slot].capMs = capMs;
++                    } else {
++                        mLuma[slot].state = LumaState::Free;
++                    }
++                }
++                mCaptureBusy = false;
++            }
++            mCv.notify_all();
++            if (mStop) break;
++        }
++    }
++
++    int findRects(const u8* luma, u8* grid, Rect* rects, int maxRects) {
++        memset(grid, 0, static_cast<size_t>(kGridX) * kGridY);
++        bool any = false;
++        for (u32 ty = 0; ty < kGridY; ty++) {
++            const u32 y0 = ty * kTile;
++            const u32 y1 = std::min(y0 + kTile, kHeight);
++            for (u32 tx = 0; tx < kGridX; tx++) {
++                const u32 x0 = tx * kTile;
++                const u32 x1 = std::min(x0 + kTile, kWidth);
++                const u64 h = hashTileLuma(luma, x0, y0, x1, y1);
++                if (mHashesValid && h != mTileHash[ty][tx]) {
++                    grid[ty * kGridX + tx] = 1;
++                    any = true;
++                }
++                mTileHash[ty][tx] = h;
++            }
++        }
++        mHashesValid = true;
++        if (!any) return 0;
++        return mergeTiles(grid, kGridX, kGridY, rects, maxRects);
++    }
++
++    void convertRect(const u8* luma, u8* stage, const Rect& r, int bw) {
++        const bool useGamma = (mGamma != 100 || mContrast != 100);
++        for (u32 y = r.top; y < r.top + r.h; y++) {
++            const u8* src = luma + static_cast<size_t>(y) * kWidth + r.left;
++            u32* dst = reinterpret_cast<u32*>(stage +
++                                              (static_cast<size_t>(y) * kWidth + r.left) *
++                                                      kPixelBytes);
++            const u32 dy = y % 14u;
++            u32 dx = r.left % 14u;
++            if (bw == 0) {
++                for (u32 i = 0; i < r.w; i++) {
++                    u32 lum = src[i];
++                    if (useGamma) lum = mGammaLut[lum];
++                    dst[i] = 0xff000000u | (lum * 0x00010101u);
++                }
++            } else if (bw == 1) {
++                for (u32 i = 0; i < r.w; i++) {
++                    u32 lum = src[i];
++                    if (useGamma) lum = mGammaLut[lum];
++                    const u32 d = kStockDither14[dy][dx];
++                    dst[i] = sDither1White[d][lum] ? 0xffffffffu : 0xff000000u;
++                    if (++dx == 14u) dx = 0;
++                }
++            } else {
++                for (u32 i = 0; i < r.w; i++) {
++                    u32 lum = src[i];
++                    if (useGamma) lum = mGammaLut[lum];
++                    const u32 d = kStockDither14[dy][dx];
++                    const u32 g = sDither16Gray[d][lum];
++                    dst[i] = 0xff000000u | (g * 0x00010101u);
++                    if (++dx == 14u) dx = 0;
++                }
++            }
++        }
++    }
++
++    bool tryPushControl() {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (mPendingJobValid) return false;
++        Job job;
++        job.kind = kJOBControl;
++        job.nr = 1;
++        job.rects[0] = {0, 0, kWidth, kHeight};
++        job.wave[0] = kWaveGc16;
++        job.umode[0] = kUpdateFull;
++        job.flags[0] = kFlagDither;
++        job.temp = kTempDefault;
++        mPendingJob = job;
++        mPendingStageIdx = -1;
++        mPendingJobValid = true;
++        mCv.notify_all();
++        return true;
++    }
++
++    bool logEnabled() const { return base::GetBoolProperty("debug.sf.eink_sink.log", false); }
++
++    void producerLoop() {
++        initTables();
++        int mode = kModeBalanced;
++        int lastMode = -1;
++        int lastDither = -1;
++        bool havePrev = false;
++        u32 currentScheme = kSchemeNormal;
++        u64 dirtyUpdates = 0;
++        long lastCleanupMs = 0;
++        long lastChangeMs = 0;
++        u8 grid[kGridY * kGridX];
++        Rect rects[kMaxRects];
++
++        for (;;) {
++            {
++                std::lock_guard<std::mutex> lock(mMutex);
++                if (mStop) break;
++            }
++
++            ModeCfg cfg;
++            std::string modePath;
++            mode = loadMode(mode, &cfg, &modePath);
++            if (cfg.scheme != currentScheme) {
++                currentScheme = cfg.scheme;
++                mWantedScheme.store(currentScheme, std::memory_order_release);
++                if (logEnabled()) ALOGI("scheme=%u", currentScheme);
++            }
++            if (cfg.gamma != mGamma || cfg.contrast != mContrast) {
++                buildGammaLut(cfg.gamma, cfg.contrast);
++                havePrev = false;
++                dirtyUpdates = 0;
++                if (logEnabled()) ALOGI("gamma=%d contrast=%d", cfg.gamma, cfg.contrast);
++            }
++            const int useDither = cfg.ditherOverride >= 0
++                    ? cfg.ditherOverride
++                    : (mode == kModeA2 || mode == kModeDu)
++                    ? 1
++                    : (mode == kModeXmode) ? 0
++                                           : 2;
++            if (mode != lastMode || (lastDither != -1 && useDither != lastDither)) {
++                if (lastDither != -1 && useDither != lastDither) {
++                    havePrev = false;
++                    dirtyUpdates = 0;
++                }
++                if (logEnabled()) {
++                    ALOGI("mode=%s dither=%d", modeName(mode), useDither);
++                }
++                lastMode = mode;
++                lastDither = useDither;
++            }
++
++            const long now = nowMs();
++            std::string cmdPath;
++            char cmd[32];
++            long cn = readConfig("command", cmd, sizeof(cmd), &cmdPath);
++            if (cn > 0 && (cmd[0] == 'c' || cmd[0] == 'r')) {
++                if (tryPushControl()) {
++                    writeSmall(cmdPath.c_str(), "done\n");
++                    dirtyUpdates = 0;
++                    lastCleanupMs = now;
++                    if (logEnabled()) ALOGI("cleanup command");
++                    continue;
++                }
++            }
++            if (dirtyUpdates > 0) {
++                const long quiet = mode == kModeFast ? kCleanupFastQuietMs
++                        : mode == kModeA2               ? kCleanupA2QuietMs
++                                                        : kCleanupBalancedQuietMs;
++                const u64 forceLimit = mode == kModeBalanced ? kCleanupForceBalanced
++                        : mode == kModeFast                  ? kCleanupForceFast
++                                                             : UINT32_MAX;
++                const bool force = dirtyUpdates >= forceLimit;
++                if ((now - lastChangeMs >= quiet && now - lastCleanupMs >= kCleanupMinIntervalMs) ||
++                    (force && now - lastCleanupMs >= kCleanupMinIntervalMs)) {
++                    if (tryPushControl()) {
++                        dirtyUpdates = 0;
++                        lastCleanupMs = now;
++                        if (logEnabled()) {
++                            ALOGI("cleanup (%s)", force ? "forced full" : "quiet full");
++                        }
++                        continue;
++                    }
++                }
++            }
++
++            int lumaIdx = -1;
++            int stageIdx = -1;
++            {
++                std::unique_lock<std::mutex> lock(mMutex);
++                auto findReadyLuma = [&]() -> int {
++                    int best = -1;
++                    for (int i = 0; i < 3; i++) {
++                        if (mLuma[i].state == LumaState::Ready &&
++                            (best < 0 || mLuma[i].seq > mLuma[best].seq)) {
++                            best = i;
++                        }
++                    }
++                    return best;
++                };
++                auto findFreeStage = [&]() -> int {
++                    for (int i = 0; i < 2; i++) {
++                        if (mStage[i].state == StageState::Free) return i;
++                    }
++                    return -1;
++                };
++                auto pred = [&] {
++                    if (mStop) return true;
++                    if (mPendingJobValid) return false;
++                    if (findReadyLuma() < 0) return false;
++                    return findFreeStage() >= 0;
++                };
++                mCv.wait_for(lock, std::chrono::milliseconds(200), pred);
++                if (mStop) break;
++                if (!pred()) continue;
++                lumaIdx = findReadyLuma();
++                stageIdx = findFreeStage();
++                if (lumaIdx < 0 || stageIdx < 0) continue;
++                mLuma[lumaIdx].state = LumaState::Processing;
++                mStage[stageIdx].state = StageState::Writing;
++            }
++
++            const u8* luma = mLuma[lumaIdx].data.get();
++            u8* stage = mStage[stageIdx].data.get();
++            const long convStart = nowMs();
++            Job job;
++            job.kind = kJOBFrame;
++            job.capMs = mLuma[lumaIdx].capMs;
++            bool didUpdate = false;
++
++            if (!havePrev) {
++                Rect full{0, 0, kWidth, kHeight};
++                convertRect(luma, stage, full, useDither);
++                findRects(luma, grid, rects, 1);
++                job.nr = 1;
++                job.rects[0] = full;
++                job.wave[0] = cfg.waveOverride >= 0 ? static_cast<u32>(cfg.waveOverride)
++                        : (mode == kModeA2)        ? kWaveAnim
++                                                   : kWaveGc16;
++                job.umode[0] = (mode == kModeA2 || cfg.waveOverride >= 0) ? kUpdatePartial
++                                                                          : kUpdateFull;
++                job.flags[0] = cfg.flagsOverride ? cfg.flagsOverride : kFlagDither;
++                job.temp = cfg.tempOverride;
++                job.minIv = 0;
++                job.copyFull = true;
++                havePrev = true;
++                didUpdate = true;
++            } else {
++                const int maxRects = (mode == kModeQuality || mode == kModeFast ||
++                                      mode == kModeA2 || mode == kModeRegal ||
++                                      mode == kModeDu || mode == kModeXmode)
++                        ? 1
++                        : 3;
++                const int nr = findRects(luma, grid, rects, maxRects);
++                if (nr > 0) {
++                    didUpdate = true;
++                    job.temp = cfg.tempOverride;
++                    job.minIv = mode == kModeQuality ? 80 : 0;
++                    if (mode == kModeQuality) {
++                        Rect full{0, 0, kWidth, kHeight};
++                        convertRect(luma, stage, full, useDither);
++                        job.nr = 1;
++                        job.rects[0] = full;
++                        job.wave[0] = kWaveGc16;
++                        job.umode[0] = kUpdateFull;
++                        job.flags[0] = cfg.flagsOverride ? cfg.flagsOverride : kFlagDither;
++                        job.copyFull = true;
++                    } else {
++                        int autoN = 0;
++                        for (int i = 0; i < nr; i++) {
++                            Rect r = rects[i];
++                            alignRect(&r);
++                            rects[i] = r;
++                            if (cfg.waveOverride >= 0) {
++                                job.wave[i] = static_cast<u32>(cfg.waveOverride);
++                                job.flags[i] = kFlagDither;
++                            } else if (mode == kModeBalanced) {
++                                job.wave[i] = kWaveAuto;
++                                job.flags[i] = kFlagDither;
++                                autoN++;
++                            } else if (mode == kModeFast) {
++                                job.wave[i] = kWaveGl16;
++                                job.flags[i] = kFlagDither;
++                            } else if (mode == kModeRegal) {
++                                job.wave[i] = kWaveGld16;
++                                job.flags[i] = kFlagDither;
++                            } else if (mode == kModeDu) {
++                                job.wave[i] = kWaveDu;
++                                job.flags[i] = kFlagDither;
++                            } else if (mode == kModeXmode) {
++                                job.wave[i] = kWaveXmode;
++                                job.flags[i] = kFlagDither;
++                            } else {
++                                job.wave[i] = kWaveAnim;
++                                job.flags[i] = kFlagDither;
++                            }
++                            if (cfg.flagsOverride) job.flags[i] = cfg.flagsOverride;
++                            job.umode[i] = kUpdatePartial;
++                        }
++                        if (mode == kModeBalanced && nr > 1 && autoN >= 1) {
++                            u32 ml = kWidth, mt = kHeight, mr = 0, mb = 0;
++                            for (int i = 0; i < nr; i++) {
++                                if (rects[i].left < ml) ml = rects[i].left;
++                                if (rects[i].top < mt) mt = rects[i].top;
++                                if (rects[i].left + rects[i].w > mr) mr = rects[i].left + rects[i].w;
++                                if (rects[i].top + rects[i].h > mb) mb = rects[i].top + rects[i].h;
++                            }
++                            Rect merged{ml, mt, mr - ml, mb - mt};
++                            alignRect(&merged);
++                            rects[0] = merged;
++                            job.nr = 1;
++                            job.wave[0] = kWaveAuto;
++                            job.umode[0] = kUpdatePartial;
++                            job.flags[0] = cfg.flagsOverride ? cfg.flagsOverride : kFlagDither;
++                        } else {
++                            job.nr = nr;
++                        }
++                        for (int i = 0; i < job.nr; i++) {
++                            job.rects[i] = rects[i];
++                            convertRect(luma, stage, rects[i], useDither);
++                        }
++                    }
++                }
++            }
++            job.convMs = nowMs() - convStart;
++
++            {
++                std::lock_guard<std::mutex> lock(mMutex);
++                if (didUpdate) {
++                    mPendingJob = job;
++                    mPendingStageIdx = stageIdx;
++                    mPendingJobValid = true;
++                    mStage[stageIdx].state = StageState::Pending;
++                }
++                mLuma[lumaIdx].state = LumaState::Free;
++                if (!didUpdate) mStage[stageIdx].state = StageState::Free;
++            }
++            mCv.notify_all();
++
++            if (didUpdate) {
++                lastChangeMs = nowMs();
++                const bool fullGc16 =
++                        job.nr == 1 && job.umode[0] == kUpdateFull && job.wave[0] == kWaveGc16;
++                if (fullGc16) {
++                    dirtyUpdates = 0;
++                } else {
++                    dirtyUpdates++;
++                }
++            }
++        }
++    }
++
++    long submitUpdate(const Rect& r, u32 wave, u32 umode, u32 flags, u32 temp, long capMs,
++                      long convMs, long cpyMs, bool log) {
++        EbcUpdate u{};
++        u.top = r.top;
++        u.left = r.left;
++        u.width = r.w;
++        u.height = r.h;
++        u.waveform_mode = wave;
++        u.update_mode = umode;
++        u.update_marker = ++mMarker;
++        u.temperature = temp;
++        u.flags = flags;
++        const long t0 = nowMs();
++        const long ret = ioctl(mEbcFd, 0x700c, &u);
++        const long dt = nowMs() - t0;
++        if (log) {
++            ALOGI("upd [%u,%u %ux%u] w=%u m=%u f=0x%05x #%u cap=%ld cv=%ld cp=%ld dt=%ldms r=%ld",
++                  r.left, r.top, r.w, r.h, wave, umode, flags, u.update_marker, capMs, convMs,
++                  cpyMs, dt, ret);
++        }
++        return ret;
++    }
++
++    void ioctlLoop() {
++        ensureMiscDir();
++        mEbcFd = open("/dev/ebc", O_RDWR | O_CLOEXEC);
++        if (mEbcFd < 0) {
++            ALOGE("open /dev/ebc failed: %s", strerror(errno));
++            return;
++        }
++        mEbc = static_cast<u8*>(mmap(nullptr, kEbcBytes, PROT_READ | PROT_WRITE, MAP_SHARED,
++                                     mEbcFd, 0));
++        if (mEbc == MAP_FAILED) {
++            ALOGE("mmap /dev/ebc failed: %s", strerror(errno));
++            mEbc = nullptr;
++            close(mEbcFd);
++            mEbcFd = -1;
++            return;
++        }
++        u32 appliedScheme = kSchemeNormal;
++        {
++            u32 s = appliedScheme;
++            const int r = ioctl(mEbcFd, 0x7006, &s);
++            if (logEnabled()) ALOGI("0x7006 scheme=%u ret=%d", s, r);
++        }
++
++        long lastUpdateMs = 0;
++        for (;;) {
++            Job job;
++            int stageIdx = -1;
++            {
++                std::unique_lock<std::mutex> lock(mMutex);
++                mCv.wait(lock, [&] { return mStop || mPendingJobValid; });
++                if (mStop && !mPendingJobValid) break;
++                job = mPendingJob;
++                stageIdx = mPendingStageIdx;
++                mPendingJobValid = false;
++                if (stageIdx >= 0) mStage[stageIdx].state = StageState::Copying;
++            }
++            mCv.notify_all();
++
++            const u32 wantScheme = mWantedScheme.load(std::memory_order_acquire);
++            if (wantScheme != appliedScheme) {
++                u32 s = wantScheme;
++                const int r = ioctl(mEbcFd, 0x7006, &s);
++                if (logEnabled()) ALOGI("0x7006 scheme=%u ret=%d", s, r);
++                appliedScheme = wantScheme;
++            }
++
++            const bool log = logEnabled();
++            long cpyMs = 0;
++            if (job.kind == kJOBFrame && stageIdx >= 0) {
++                const long cpy0 = nowMs();
++                const u8* src = mStage[stageIdx].data.get();
++                if (job.copyFull) {
++                    memcpy(mEbc, src, kEbcBytes);
++                } else {
++                    for (int i = 0; i < job.nr; i++) {
++                        copyRectToEbc(src, mEbc, job.rects[i]);
++                    }
++                }
++                cpyMs = nowMs() - cpy0;
++            }
++            if (stageIdx >= 0) {
++                {
++                    std::lock_guard<std::mutex> lock(mMutex);
++                    mStage[stageIdx].state = StageState::Free;
++                }
++                mCv.notify_all();
++            }
++
++            if (job.kind == kJOBControl) {
++                if (log) ALOGI("cleanup submit");
++                submitUpdate(job.rects[0], job.wave[0], job.umode[0], job.flags[0], job.temp, 0, 0,
++                             0, log);
++                lastUpdateMs = nowMs();
++            } else if (job.kind == kJOBFrame) {
++                if (job.minIv > 0) {
++                    const long wait = lastUpdateMs + job.minIv - nowMs();
++                    if (wait > 0) sleepMs(wait);
++                }
++                for (int i = 0; i < job.nr; i++) {
++                    submitUpdate(job.rects[i], job.wave[i], job.umode[i], job.flags[i], job.temp,
++                                 0, i == 0 ? job.convMs : 0, i == 0 ? cpyMs : 0, log);
++                }
++                lastUpdateMs = nowMs();
++            }
++            if (mStop) {
++                // drain nothing further
++                break;
++            }
++        }
++        if (mEbc != nullptr) munmap(mEbc, kEbcBytes);
++        if (mEbcFd >= 0) close(mEbcFd);
++        mEbc = nullptr;
++        mEbcFd = -1;
++    }
++};
++
++EinkEpdSink::EinkEpdSink() : mImpl(new Impl()) {}
++
++EinkEpdSink::~EinkEpdSink() {
++    delete mImpl;
++    mImpl = nullptr;
++}
++
++EinkEpdSink& EinkEpdSink::get() {
++    static EinkEpdSink sSink;
++    return sSink;
++}
++
++bool EinkEpdSink::isEnabled() const {
++    return base::GetBoolProperty("debug.sf.eink_sink", false);
++}
++
++void EinkEpdSink::submitFrame(const sp<GraphicBuffer>& buffer, base::unique_fd fence) {
++    mImpl->submit(buffer, std::move(fence));
++}
++
++} // namespace android::compositionengine
+diff --git a/services/surfaceflinger/CompositionEngine/src/Output.cpp b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+index 5aff167..1546f35 100644
+--- a/services/surfaceflinger/CompositionEngine/src/Output.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/Output.cpp
+@@ -21,6 +21,7 @@
+ #include <compositionengine/CompositionEngine.h>
+ #include <compositionengine/CompositionRefreshArgs.h>
+ #include <compositionengine/DisplayColorProfile.h>
++#include <compositionengine/EinkEpdSink.h>
+ #include <compositionengine/LayerFE.h>
+ #include <compositionengine/LayerFECompositionState.h>
+ #include <compositionengine/RenderSurface.h>
+@@ -882,6 +883,12 @@ void Output::updateCompositionState(const compositionengine::CompositionRefreshA
+ 
+     mLayerRequestingBackgroundBlur = findLayerRequestingBackgroundComposition();
+     bool forceClientComposition = mLayerRequestingBackgroundBlur != nullptr;
++    // E-ink sink: compose the physical panel once on the GPU into the client target, which
++    // EinkEpdSink reads directly for /dev/ebc updates instead of HWC device composition
++    // plus a separate userspace screenshot capture.
++    const bool forceClientCompositionForSink =
++            EinkEpdSink::get().isEnabled() &&
++            getDisplayIdVariant().and_then(asPhysicalDisplayId).has_value();
+ 
+     auto* properties = getOverlaySupport();
+ 
+@@ -892,7 +899,8 @@ void Output::updateCompositionState(const compositionengine::CompositionRefreshA
+                 refreshArgs.forcedClientCompositionLayerStacks.contains(outputLayerStack);
+ 
+         layer->updateCompositionState(refreshArgs.updatingGeometryThisFrame,
+-                                      layerForceClientComposition || forceClientComposition,
++                                      layerForceClientComposition || forceClientComposition ||
++                                              forceClientCompositionForSink,
+                                       refreshArgs.internalDisplayRotationFlags,
+                                       properties ? properties->lutProperties : std::nullopt);
+ 
+@@ -1252,6 +1260,7 @@ GpuCompositionResult Output::prepareFrameAsync() {
+     const bool dequeueSucceeded = dequeueRenderBuffer(&bufferFence, &buffer);
+     GpuCompositionResult compositionResult;
+     if (dequeueSucceeded) {
++        compositionResult.sinkBuffer = buffer;
+         std::optional<base::unique_fd> optFd =
+                 composeSurfaces(Region::INVALID_REGION, buffer, bufferFence);
+         if (optFd) {
+@@ -1381,6 +1390,17 @@ void Output::finishFrame(GpuCompositionResult&& result) {
+         mRenderSurface->setBufferDamage(
+                 dirty.intersect(outputState.framebufferSpace.getBoundsAsRect()));
+     }
++    const std::shared_ptr<renderengine::ExternalTexture> sinkTexture =
++            buffer ? buffer : result.sinkBuffer;
++    if (EinkEpdSink::get().isEnabled() && outputState.usesClientComposition &&
++        getDisplayIdVariant().and_then(asPhysicalDisplayId) && sinkTexture != nullptr &&
++        sinkTexture->getBuffer() != nullptr) {
++        base::unique_fd sinkFence;
++        if (optReadyFence->get() >= 0) {
++            sinkFence.reset(dup(optReadyFence->get()));
++        }
++        EinkEpdSink::get().submitFrame(sinkTexture->getBuffer(), std::move(sinkFence));
++    }
+     // swap buffers (presentation)
+     mRenderSurface->queueBuffer(std::move(*optReadyFence), getHdrSdrRatio(buffer));
+ }
+-- 
+2.56.1
+
