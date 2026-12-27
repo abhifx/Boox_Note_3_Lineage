@@ -1,0 +1,27 @@
+--- a/ink/view/input.lua
++++ b/ink/view/input.lua
+@@ -84,8 +84,12 @@
+ -- rejection would take the pen for a hand and move the page with it.
+ function InkAwayView:androidPenTypes()
+     if InkAwayView._android_pen_types == nil then
+-        local ok, r = pcall(function() return require("android").lib.AMOTION_EVENT_TOOL_TYPE_STYLUS ~= nil end)
+-        InkAwayView._android_pen_types = (ok and r) and true or false
++        if package.loaded["ink_android_pen_types"] then
++            InkAwayView._android_pen_types = true
++        else
++            local ok, r = pcall(function() return require("android").lib.AMOTION_EVENT_TOOL_TYPE_STYLUS ~= nil end)
++            InkAwayView._android_pen_types = (ok and r) and true or false
++        end
+     end
+     return InkAwayView._android_pen_types
+ end
+--- a/ink/reader/penhighlight.lua
++++ b/ink/reader/penhighlight.lua
+@@ -94,6 +94,7 @@
+     input = input or Device.input
+     if not (input and type(input.registerStylusCallback) == "function") then return false end
+     if Device.isAndroid and Device:isAndroid() then
++        if package.loaded["ink_android_pen_types"] then return true end
+         local ok, r = pcall(function() return require("android").lib.AMOTION_EVENT_TOOL_TYPE_STYLUS ~= nil end)
+         return ok and r == true
+     end

@@ -18,6 +18,11 @@ Complete device overlay, patches, manifests, build scripts, and `InkCenter v3.13
     post-pen-up app frame (bounded `fresh_luma_ms=450`) with urgent final-frame capture
   - One resync per stroke, stale pre-pen-up luma discarded, older queued lumas dropped at
     pen resync so tails cannot be reverted; dropped frames force a full-frame resync
+  - App-switch ghosting fix: the post-pen scheme hold applies only to small partial frames,
+    so app-switch/full updates use the normal scheme and waveform; after a foreground app
+    change settles, one full-screen GC16 cleanup from the live shadow clears previous-app
+    ghosting before pen strokes (visible around fast DU ink updates)
+  - Optional shadow/luma diagnostics behind `debug.sf.eink_sink.dump_ebc` (off by default)
   - Cumulative `mPenBg`/`mPenCleanBg` shadows, clean-shadow fallback for static screens,
     and a2 fast full-frame baseline to avoid blocking raw pen on mode changes
   - `InkCenter` master **Low-latency pen: ON/OFF** toggle in the floating panel plus
@@ -40,7 +45,8 @@ Complete device overlay, patches, manifests, build scripts, and `InkCenter v3.13
 - `patches/device_phh_treble/` — `board-base.mk` (`/onyxconfig`) and `lineage_arm64_bvN4.mk` hook
 - `manifests/` — `.repo/local_manifests/` files (`manifest.xml`, `note3-slim.xml`)
 - `scripts/` — `setup-note3-a16-tree.sh`, `build-note3-a16.sh`, `install-note3-overlay.sh`
-- `docs/` — `BASE_COMMITS.txt`, `apply-gsi-patches.log`
+- `docs/` — `BASE_COMMITS.txt`, `apply-gsi-patches.log`, `koreader-plugin-setup.md`
+- `patches/koreader/` — Android stylus tool-type backport for KOReader v2026.07.1 and the matching Ink Away pen-types patch
 
 ## Rebuilding from Scratch
 1. Initialize & sync LineageOS 23.2 + local manifests (`scripts/setup-note3-a16-tree.sh`).
