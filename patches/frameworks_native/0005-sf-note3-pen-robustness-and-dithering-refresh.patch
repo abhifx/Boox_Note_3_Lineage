@@ -1,0 +1,556 @@
+diff --git a/libs/renderengine/skia/EinkBlueNoise.h b/libs/renderengine/skia/EinkBlueNoise.h
+index d609480..f761c62 100644
+--- a/libs/renderengine/skia/EinkBlueNoise.h
++++ b/libs/renderengine/skia/EinkBlueNoise.h
+@@ -93,4 +93,25 @@ static constexpr uint8_t kEinkBlueNoise[kEinkBlueNoiseSize * kEinkBlueNoiseSize]
+     3, 132, 225, 194, 154, 249, 77, 47, 146, 65, 195, 92, 56, 189, 112, 246, 24, 193, 92, 226, 201, 81, 177, 48, 190, 223, 5, 186, 117, 30, 68, 197, 93, 158, 37, 183, 115, 67, 218, 121, 230, 182, 115, 60, 172, 19, 162, 84, 28, 100, 225, 73, 128, 179, 255, 161, 88, 238, 0, 131, 92, 170, 121, 239,
+ };
+ 
++// Exact 14x14 void-and-cluster blue-noise matrix from stock Onyx Boox Note 3
++// (permutation of 0..195). Used by kEinkRenderHdSkSL for smooth 16-level ordered dithering
++// without error-diffusion worms or blotches.
++static constexpr int kEinkBlueNoise14Size = 14;
++static constexpr uint8_t kEinkBlueNoise14[kEinkBlueNoise14Size * kEinkBlueNoise14Size] = {
++    131, 187,   8,  78,  50,  18, 134,  89, 155, 102,  29,  95, 184,  73,
++     22,  86, 113, 171, 142, 105,  34, 166,   9,  60, 151, 128,  40, 110,
++    168, 137,  45,  28,  64, 188,  82,  54, 124, 189,  80,  13, 156,  56,
++      7,  61, 186, 121, 154,   6, 108, 177,  24, 100,  38, 176,  93, 123,
++     83, 148,  96,  17,  88, 133,  44, 145,  69, 161, 139,  72,  30, 181,
++    115,  27, 163,  47, 178,  65, 164,  14, 120,  48,   5, 127, 153,  52,
++    190,  58, 126,  81, 116,  21, 106,  77, 173,  92, 191,  63,  99,  12,
++     76, 144,   4, 185,  37, 149, 192,  39, 135,  23, 117,  31, 170, 132,
++     35, 172, 103,  66, 129,  79,   3,  97,  57, 159,  70, 141,  53,  94,
++    114,  20,  49, 158,  19, 146, 169, 122, 183,  11, 104, 180,   2, 165,
++    152,  87, 182, 118,  91,  42,  67,  25,  84, 147,  43,  85, 125,  68,
++     16, 136,  71,  10, 193, 112, 160, 138,  51, 111, 162,  26, 194,  46,
++    174, 107,  41, 143,  33,  74,   1, 101, 195,  15,  75, 140, 109,  90,
++     32,  62, 157,  98, 167, 119, 179,  59,  36, 130, 175,  55,   0, 150,
++};
++
+ } // namespace android::renderengine::skia
+diff --git a/libs/renderengine/skia/EinkShaders.h b/libs/renderengine/skia/EinkShaders.h
+index a66658c..0b0f167 100644
+--- a/libs/renderengine/skia/EinkShaders.h
++++ b/libs/renderengine/skia/EinkShaders.h
+@@ -204,6 +204,7 @@ inline constexpr char kEinkRenderHdSkSL[] = R"(
+     uniform float edgeNoDither;
+     uniform float edgeTrim;
+     uniform float edgeTrimInv;
++    uniform float cleanSkip;
+     uniform half3 lumaW;
+     uniform half lumaB;
+     // Output value per step (DisplaySettings::einkLevelMap): 0 for level 0, 250/255 for level 15
+@@ -218,7 +219,8 @@ inline constexpr char kEinkRenderHdSkSL[] = R"(
+     }
+     half4 main(float2 xy) {
+         half l = luma(xy);
+-        half t = saturate((l - 0.04) * invSpan);
++        // Linear [0, white16] span (no 0.04 shadow crush) matching Note 3's smooth 16-level path.
++        half t = saturate(l * invSpan);
+         // Pure black and white (~85% of a page, including EinkPalette.PAPER 0xFEFEFE) skip
+         // neighbor reads, noise fetch, pow, and LUT lookup entirely.
+         if (t <= 0.0) return half4(pv0.x, pv0.x, pv0.x, 1.0);
+@@ -248,7 +250,7 @@ inline constexpr char kEinkRenderHdSkSL[] = R"(
+                         half u = (l - lo) / spread;
+                         half uTrim = saturate((u - edgeTrim) * edgeTrimInv);
+                         half lClean = mix(l, lo + uTrim * spread, s);
+-                        t = saturate((lClean - 0.04) * invSpan);
++                        t = saturate(lClean * invSpan);
+                         if (t <= 0.0) return half4(pv0.x, pv0.x, pv0.x, 1.0);
+                         if (t >= 1.0 && !wantContour) return half4(pv3.w, pv3.w, pv3.w, 1.0);
+                     }
+@@ -269,8 +271,38 @@ inline constexpr char kEinkRenderHdSkSL[] = R"(
+         }
+         if (t <= 0.0) return half4(pv0.x, pv0.x, pv0.x, 1.0);
+         if (t >= 1.0) return half4(pv3.w, pv3.w, pv3.w, 1.0);
+-        half th = edge >= 1.0 ? 0.5 : mix((noise.eval(xy).r * 255.0 + 0.5) / 256.0, 0.5, edge);
+-        half q = clamp(floor(t * 15.0 + th), 0.0, 15.0);
++        // Exact Note 3 14x14 void-and-cluster ordered dither (float precision for PowerVR GE8320).
++        // When cleanSkip > 0, interpolate cleanly across broken ED0584A01 waveform levels:
++        //   cleanSkip == 1: skip level 9 (0x90..0x9f, 144..159) -> dither [8..10] across [136..168]
++        //   cleanSkip >= 2: skip levels 9 & 10 (144..175) -> dither [8..11] across [136..184]
++        half q;
++        if (edge >= 1.0) {
++            q = clamp(floor(t * 15.0 + 0.5), 0.0, 15.0);
++        } else {
++            float lum = clamp(float(t) * 255.0, 0.0, 255.0);
++            float d = floor(float(noise.eval(xy).r) * 255.0 + 0.5);
++            float rank = d / 196.0;
++            half q14;
++            if (cleanSkip >= 1.5 && lum > 136.0 && lum < 184.0) {
++                float frac = (lum - 136.0) / 48.0;
++                q14 = (frac > rank) ? 11.0 : 8.0;
++            } else if (cleanSkip >= 0.5 && cleanSkip < 1.5 && lum > 136.0 && lum < 168.0) {
++                float frac = (lum - 136.0) / 32.0;
++                q14 = (frac > rank) ? 10.0 : 8.0;
++            } else {
++                float lumI = clamp(floor(lum + 0.5), 0.0, 255.0);
++                float q0 = floor(lumI / 17.0);
++                float rem = lumI - q0 * 17.0;
++                float thr = floor(d * 17.0 / 196.0);
++                q14 = half((rem > thr && q0 < 15.0) ? q0 + 1.0 : q0);
++                if (cleanSkip >= 1.5 && (q14 == 9.0 || q14 == 10.0)) {
++                    q14 = lum < 160.0 ? 8.0 : 11.0;
++                } else if (cleanSkip >= 0.5 && q14 == 9.0) {
++                    q14 = lum < 152.0 ? 8.0 : 10.0;
++                }
++            }
++            q = edge > 0.0 ? clamp(floor(mix(q14, t * 15.0 + 0.5, edge)), 0.0, 15.0) : q14;
++        }
+         half4 row;
+         half base;
+         if (q < 8.0) {
+diff --git a/libs/renderengine/skia/SkiaRenderEngine.cpp b/libs/renderengine/skia/SkiaRenderEngine.cpp
+index fcb0f76..767b317 100644
+--- a/libs/renderengine/skia/SkiaRenderEngine.cpp
++++ b/libs/renderengine/skia/SkiaRenderEngine.cpp
+@@ -17,6 +17,7 @@
+ #define ATRACE_TAG ATRACE_TAG_GRAPHICS
+ 
+ #include "SkiaRenderEngine.h"
++#include <sys/system_properties.h>
+ 
+ #include <SkBlendMode.h>
+ #include <SkBlurTypes.h>
+@@ -380,6 +381,8 @@ void SkiaRenderEngine::finishRenderingAndAbandonContexts() {
+     mEinkPageTracker.reset(); // its surfaces belong to the contexts
+     mEinkNoiseShader.reset();
+     mEinkNoise.reset();       // and so does the noise texture
++    mEinkNoise14Shader.reset();
++    mEinkNoise14.reset();
+     mEinkNoiseContext = nullptr;
+ 
+     // ~SkiaGpuContext must be called before GPU API contexts are torn down.
+@@ -815,41 +818,63 @@ bool SkiaRenderEngine::drawEinkRender(const DisplaySettings& display,
+         return SkImages::RasterFromPixmapCopy(
+                 SkPixmap(info, kEinkBlueNoise, static_cast<size_t>(kEinkBlueNoiseSize)));
+     }();
++    static const sk_sp<SkImage> sNoise14 = [] {
++        const SkImageInfo info = SkImageInfo::Make(kEinkBlueNoise14Size, kEinkBlueNoise14Size,
++                                                   kGray_8_SkColorType, kOpaque_SkAlphaType);
++        return SkImages::RasterFromPixmapCopy(
++                SkPixmap(info, kEinkBlueNoise14, static_cast<size_t>(kEinkBlueNoise14Size)));
++    }();
+     // The noise as a texture of the canvas's GPU context, made once per context: drawn as a
+     // raster image, it was uploaded again on every frame (64x64, 0.25 ms on average, up to
+     // 2.5 ms; perfetto, 2026-12-03). The raster image when there is no Ganesh context (Graphite)
+     // or the upload failed.
+     GrRecordingContext* const gpu = canvas->recordingContext();
+-    if (!mEinkNoise || !mEinkNoiseShader || mEinkNoiseContext != gpu) {
++    if (!mEinkNoise || !mEinkNoiseShader || !mEinkNoise14 || !mEinkNoise14Shader ||
++        mEinkNoiseContext != gpu) {
+         mEinkNoiseShader.reset();
+-        mEinkNoise = nullptr;
+-        if (GrDirectContext* direct = GrAsDirectContext(gpu); direct && sNoise) {
+-            mEinkNoise = SkImages::TextureFromImage(direct, sNoise, skgpu::Mipmapped::kNo,
+-                                                    skgpu::Budgeted::kNo);
++        mEinkNoise.reset();
++        mEinkNoise14Shader.reset();
++        mEinkNoise14.reset();
++        if (GrDirectContext* direct = GrAsDirectContext(gpu); direct) {
++            if (sNoise) {
++                mEinkNoise = SkImages::TextureFromImage(direct, sNoise, skgpu::Mipmapped::kNo,
++                                                        skgpu::Budgeted::kNo);
++            }
++            if (sNoise14) {
++                mEinkNoise14 = SkImages::TextureFromImage(direct, sNoise14, skgpu::Mipmapped::kNo,
++                                                          skgpu::Budgeted::kNo);
++            }
+         }
+         if (!mEinkNoise) mEinkNoise = sNoise;
++        if (!mEinkNoise14) mEinkNoise14 = sNoise14;
+         if (mEinkNoise) {
+             // a data texture: no colour conversion, no filtering
+             mEinkNoiseShader = mEinkNoise->makeRawShader(SkTileMode::kRepeat, SkTileMode::kRepeat,
+                                                          SkSamplingOptions(SkFilterMode::kNearest));
+         }
++        if (mEinkNoise14) {
++            mEinkNoise14Shader = mEinkNoise14->makeRawShader(
++                    SkTileMode::kRepeat, SkTileMode::kRepeat,
++                    SkSamplingOptions(SkFilterMode::kNearest));
++        }
+         mEinkNoiseContext = gpu;
+     }
+     const sk_sp<SkRuntimeEffect>& effect = e.mode >= 2 ? sEffectHd
+             : e.mode == 1                              ? sEffectFast
+                                                        : sEffectFull;
+-    if (!effect || !mEinkNoiseShader || !frame) return false;
++    const sk_sp<SkShader>& noiseShader = e.mode >= 2 ? mEinkNoise14Shader : mEinkNoiseShader;
++    if (!effect || !noiseShader || !frame) return false;
+     SkRuntimeShaderBuilder builder(effect);
+     builder.child("img") = frame->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
+                                              SkSamplingOptions(SkFilterMode::kNearest));
+-    builder.child("noise") = mEinkNoiseShader;
++    builder.child("noise") = noiseShader;
+     const float sgn = e.invert ? -1.f : 1.f;
+     builder.uniform("lumaW") = SkV3{sgn * 0.299f, sgn * 0.587f, sgn * 0.114f};
+     builder.uniform("lumaB") = e.invert ? 1.f : 0.f;
+     if (e.mode >= 2) {
+         const float white16 = std::max(0.5f, std::min(1.f, e.white16));
+         builder.uniform("gamma16") = std::max(e.gamma16, 0.1f);
+-        builder.uniform("invSpan") = 1.f / std::max(white16 - 0.04f, 0.1f);
++        builder.uniform("invSpan") = 1.f / std::max(white16, 0.1f);
+         builder.uniform("c0") = e.contour0;
+         builder.uniform("cmax") = e.contourMax;
+         builder.uniform("clight") = e.contourLight;
+@@ -861,12 +886,27 @@ bool SkiaRenderEngine::drawEinkRender(const DisplaySettings& display,
+         builder.uniform("edgeNoDither") = e.edgeNoDither ? 1.f : 0.f;
+         builder.uniform("edgeTrim") = edgeTrim;
+         builder.uniform("edgeTrimInv") = 1.f / std::max(1.f - 2.f * edgeTrim, 0.01f);
++        static const prop_info* sCleanSkipPi = __system_property_find("debug.sf.eink.clean_skip");
++        static uint32_t sCleanSkipSerial = ~0u;
++        static float sCleanSkipVal = 2.f;
++        if (!sCleanSkipPi) sCleanSkipPi = __system_property_find("debug.sf.eink.clean_skip");
++        if (sCleanSkipPi) {
++            const uint32_t serial = __system_property_serial(sCleanSkipPi);
++            if (serial != sCleanSkipSerial) {
++                sCleanSkipSerial = serial;
++                char buf[PROP_VALUE_MAX] = {};
++                if (__system_property_read(sCleanSkipPi, nullptr, buf) > 0) {
++                    sCleanSkipVal = static_cast<float>(std::atoi(buf));
++                }
++            }
++        }
++        builder.uniform("cleanSkip") = sCleanSkipVal;
+         float pv[16];
+         for (int k = 0; k < 16; k++) {
+             const uint32_t level = static_cast<uint32_t>((e.levelMap >> (4 * k)) & 0xFu);
+             pv[k] = (level == 0u        ? 0.f
+-                             : level == 15u ? 250.f
+-                                            : static_cast<float>(level * 16u + 2u)) /
++                             : level == 15u ? 255.f
++                                            : static_cast<float>(level * 16u + 8u)) /
+                     255.f;
+         }
+         builder.uniform("pv0") = SkV4{pv[0], pv[1], pv[2], pv[3]};
+diff --git a/libs/renderengine/skia/SkiaRenderEngine.h b/libs/renderengine/skia/SkiaRenderEngine.h
+index 7d6760c..364bf69 100644
+--- a/libs/renderengine/skia/SkiaRenderEngine.h
++++ b/libs/renderengine/skia/SkiaRenderEngine.h
+@@ -227,6 +227,8 @@ private:
+     // The e-ink pass's blue noise as a texture of the GPU context it was made in (drawEinkRender).
+     sk_sp<SkImage> mEinkNoise GUARDED_BY(mRenderingMutex);
+     sk_sp<SkShader> mEinkNoiseShader GUARDED_BY(mRenderingMutex);
++    sk_sp<SkImage> mEinkNoise14 GUARDED_BY(mRenderingMutex);
++    sk_sp<SkShader> mEinkNoise14Shader GUARDED_BY(mRenderingMutex);
+     const void* mEinkNoiseContext GUARDED_BY(mRenderingMutex) = nullptr; // identity only
+ 
+     // Same as mContext, but for protected content (eg. DRM)
+diff --git a/services/surfaceflinger/CompositionEngine/src/EinkEpdSink.cpp b/services/surfaceflinger/CompositionEngine/src/EinkEpdSink.cpp
+index 5a2bf81..67db45e 100644
+--- a/services/surfaceflinger/CompositionEngine/src/EinkEpdSink.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/EinkEpdSink.cpp
+@@ -1106,6 +1106,20 @@ struct EinkEpdSink::Impl {
+         return false;
+     }
+ 
++    // After a pen-up, temporarily prioritize capture of the app's final
++    // rendered stroke frame. Without this, SF can skip submitFrame() for the
++    // last Saber frame while EPDC raw pen updates keep the queue busy, so the
++    // resync never sees the tail of the stroke in a fresh luma.
++    bool penCaptureUrgent() const {
++        if (mPenBusy.load(std::memory_order_acquire)) return false;
++        const long up = mPenUpMs.load(std::memory_order_acquire);
++        if (up == 0) return false;
++        const long grace = std::max<long>(
++                0, base::GetIntProperty("debug.sf.eink_pen.capture_grace_ms", 650));
++        if (grace <= 0) return false;
++        return nowMs() - up < grace;
++    }
++
+     bool penLogEnabled() const {
+         return base::GetBoolProperty("debug.sf.eink_pen.log", false) || logEnabled();
+     }
+@@ -2212,7 +2226,8 @@ struct EinkEpdSink::Impl {
+         int fd = -1;
+         int curX = 0, curY = 0, curP = 0;
+         bool down = false, active = false;
+-        bool curFresh = false;
++        bool haveX = false, haveY = false;
++        bool upPending = false;
+         int prevX = 0, prevY = 0;
+         int cfgFlip = 0;
+         u32 cfgFlags = kFlagHandwrite | kFlagDither;
+@@ -2294,8 +2309,8 @@ struct EinkEpdSink::Impl {
+                 const u16 code = evs[i].code;
+                 const int val = evs[i].value;
+                 if (type == EV_ABS) {
+-                    if (code == ABS_X) { curX = val; curFresh = true; }
+-                    else if (code == ABS_Y) { curY = val; curFresh = true; }
++                    if (code == ABS_X) { curX = val; haveX = true; }
++                    else if (code == ABS_Y) { curY = val; haveY = true; }
+                     else if (code == ABS_PRESSURE) curP = val;
+                 } else if (type == EV_KEY && code == BTN_TOOL_RUBBER) {
+                     rubber = val != 0;
+@@ -2304,21 +2319,28 @@ struct EinkEpdSink::Impl {
+                     if (nd && !down) {
+                         loadPenCfg(&cfgEnabled, &cfgFlags, &cfgFlip);
+                         active = cfgEnabled;
++                        upPending = false;
+                         if (active) {
+                             beginPenStroke();
+                         }
+                         prevX = -1;
+                         prevY = -1;
+                     } else if (!nd && down) {
+-                        curFresh = false;
+-                        if (active) {
++                        // Defer endPenStroke() until SYN_REPORT so the final
++                        // coordinates in the pen-up packet are drawn into the
++                        // raw overlay before the resync starts.
++                        if (active) upPending = true;
++                    }
++                    down = nd;
++                } else if (type == EV_SYN && code == SYN_REPORT && active) {
++                    if (!haveX || !haveY) {
++                        if (upPending) {
++                            upPending = false;
+                             active = false;
+                             endPenStroke();
+                         }
++                        continue;
+                     }
+-                    down = nd;
+-                } else if (type == EV_SYN && code == SYN_REPORT && active) {
+-                    if (prevX < 0 && !curFresh) continue;
+                     u32 px = 0, py = 0;
+                     if (portrait) {
+                         penMapPortrait(static_cast<u32>(curX), static_cast<u32>(curY), cfgFlip, &px,
+@@ -2355,6 +2377,11 @@ struct EinkEpdSink::Impl {
+                         prevX = ix;
+                         prevY = iy;
+                     }
++                    if (upPending) {
++                        upPending = false;
++                        active = false;
++                        endPenStroke();
++                    }
+                 }
+             }
+         }
+@@ -2892,17 +2919,41 @@ struct EinkEpdSink::Impl {
+             // over the raw-ink ghost rect and submit one partial DU resync.
+             // The one-resync-per-stroke guard in the predicate still applies.
+             if (penResync && penSeq != resyncBuiltSeq && !controlPending) {
++                const long penUpAt = mPenUpMs.load(std::memory_order_relaxed);
++                const long freshMs = std::max<long>(
++                        0, base::GetIntProperty("debug.sf.eink_pen.fresh_luma_ms", 450));
+                 bool queueClean = false;
+                 {
+                     std::lock_guard<std::mutex> lock(mMutex);
+                     if (!mPendingJobValid) {
+-                        bool haveReady = false;
++                        bool haveFresh = false;
++                        bool anyReady = false;
+                         bool captureBusy = false;
+                         for (int i = 0; i < 3; i++) {
+-                            if (mLuma[i].state == LumaState::Ready) haveReady = true;
++                            if (mLuma[i].state == LumaState::Ready &&
++                                mLuma[i].submitMs <= penUpAt) {
++                                // Drop stale frames captured at/before pen-up;
++                                // applying one after the stroke would bring old
++                                // screen content (or a partial stroke) back.
++                                mLuma[i].state = LumaState::Free;
++                                mLuma[i].damage.clear();
++                                continue;
++                            }
++                            if (mLuma[i].state == LumaState::Ready) {
++                                anyReady = true;
++                                if (mLuma[i].submitMs >= penUpAt) haveFresh = true;
++                            }
+                             if (mLuma[i].state == LumaState::Writing) captureBusy = true;
+                         }
+-                        queueClean = !haveReady && !captureBusy;
++                        if (!haveFresh && !captureBusy) {
++                            if (freshMs > 0) {
++                                // Wait for the app's final post-stroke frame;
++                                // stale mid-stroke luma must not erase the tail.
++                                queueClean = (nowMs() - penUpAt) >= freshMs;
++                            } else {
++                                queueClean = !anyReady;
++                            }
++                        }
+                     }
+                 }
+                 if (queueClean) {
+@@ -3092,14 +3143,26 @@ struct EinkEpdSink::Impl {
+             bool carry = false;
+             {
+                 std::unique_lock<std::mutex> lock(mMutex);
++                const long penUpSnapshot = mPenUpMs.load(std::memory_order_relaxed);
+                 auto findReadyLuma = [&]() -> int {
+                     int best = -1;
++                    int bestFresh = -1;
+                     for (int i = 0; i < 3; i++) {
+-                        if (mLuma[i].state == LumaState::Ready &&
+-                            (best < 0 || mLuma[i].seq > mLuma[best].seq)) {
+-                            best = i;
++                        if (mLuma[i].state != LumaState::Ready) continue;
++                        if (penUpSnapshot > 0 && mLuma[i].submitMs <= penUpSnapshot) {
++                            // Never apply a luma captured at/before pen-up after
++                            // the stroke; it may hold old text or a partial stroke.
++                            mLuma[i].state = LumaState::Free;
++                            mLuma[i].damage.clear();
++                            continue;
++                        }
++                        if (best < 0 || mLuma[i].seq > mLuma[best].seq) best = i;
++                        if (penResync && mLuma[i].submitMs >= penUpSnapshot &&
++                            (bestFresh < 0 || mLuma[i].seq > mLuma[bestFresh].seq)) {
++                            bestFresh = i;
+                         }
+                     }
++                    if (penResync && bestFresh >= 0) return bestFresh;
+                     return best;
+                 };
+                 auto findFreeStage = [&]() -> int {
+@@ -3133,22 +3196,34 @@ struct EinkEpdSink::Impl {
+                     }
+                     const int ready = findReadyLuma();
+                     if (ready < 0) return false;
+-                    // After a raw pen stroke, optionally prefer luma submitted
+-                    // after pen-up. When wait_app_frame is off (the default for
+-                    // the dedicated self-capture-off pen path), accept the newest
+-                    // ready luma after resume_ms so static apps (Settings/launcher)
+-                    // still resync and clear the raw preview immediately.
+-                    const long penUpSnapshot = mPenUpMs.load(std::memory_order_relaxed);
+-                    if (penResync && mLuma[ready].submitMs < penUpSnapshot &&
+-                        base::GetBoolProperty("debug.sf.eink_pen.wait_app_frame", false)) {
+-                        const long maxWait = std::max<long>(
+-                                0, base::GetIntProperty("debug.sf.eink_pen.app_frame_max_ms",
+-                                                        static_cast<int>(kPenAppFrameMaxMs)));
+-                        if (nowMs() - penUpSnapshot < maxWait) return false;
++                    // A pen-exit resync must use a luma captured from a frame
++                    // submitted after pen-up; a stale mid-stroke frame would
++                    // overwrite the raw stroke and hide its tail. Wait up to
++                    // fresh_luma_ms, then the clean-shadow fallback above clears
++                    // raw ink on truly static screens.
++                    if (penResync) {
++                        const long freshMs = std::max<long>(
++                                0, base::GetIntProperty("debug.sf.eink_pen.fresh_luma_ms", 450));
++                        // Never resync from a luma submitted before pen-up: reused
++                        // client-target buffers can contain stale content from an
++                        // earlier screen (rogue old text/marks). If no fresh frame
++                        // arrives before the deadline, the clean-shadow fallback
++                        // above restores the clean app shadow instead.
++                        if (freshMs > 0 && mLuma[ready].submitMs < penUpSnapshot) {
++                            return false;
++                        }
+                     }
+                     return findFreeStage() >= 0;
+                 };
+-                const long waitMs = (cleanupWaiting || (settleMs > 0 && motionDirty)) ? 25 : 200;
++                long waitMs = (cleanupWaiting || (settleMs > 0 && motionDirty)) ? 25 : 200;
++                if (penResync) {
++                    const long freshMs = std::max<long>(
++                            0, base::GetIntProperty("debug.sf.eink_pen.fresh_luma_ms", 450));
++                    const long remaining = penUpSnapshot + freshMs - nowMs();
++                    if (remaining > 0 && remaining < waitMs) {
++                        waitMs = std::max<long>(1, remaining);
++                    }
++                }
+                 mCv.wait_for(lock, std::chrono::milliseconds(waitMs), pred);
+                 if (mStop) break;
+                 if (!pred()) continue;
+@@ -3229,6 +3304,24 @@ struct EinkEpdSink::Impl {
+                 // diffs so lifting the pen does not stall the EPDC with a full
+                 // 1872x1404 update. Fall back to a full frame when ghost state
+                 // is missing, oversized, or hashes are invalid.
++                //
++                // Drop older Ready luma slots that were captured before the
++                // chosen post-stroke frame. Leaving them to be processed after
++                // the resync would revert the stroke to an earlier state and
++                // erase its tail. Normal (non-pen) frames keep the original
++                // per-frame processing so app animations and partial updates
++                // are not merged or skipped.
++                {
++                    std::lock_guard<std::mutex> lock(mMutex);
++                    const u64 chosenSeq = mLuma[lumaIdx].seq;
++                    for (int i = 0; i < 3; i++) {
++                        if (i == lumaIdx || mLuma[i].state != LumaState::Ready) continue;
++                        if (mLuma[i].seq < chosenSeq) {
++                            mLuma[i].state = LumaState::Free;
++                            mLuma[i].damage.clear();
++                        }
++                    }
++                }
+                 Rect ghostSnap{};
+                 {
+                     std::lock_guard<std::mutex> lock(mMutex);
+@@ -3257,9 +3350,33 @@ struct EinkEpdSink::Impl {
+                         padded.w > 0 && padded.h > 0 && ghostArea <= (kLumaBytes / 2);
+                 Rect resyncRect{0, 0, kWidth, kHeight};
+                 if (usePartial) {
++                    // Only scan the raw-ink ghost plus the app damage reported
++                    // with this luma. Reused SF client-target buffers may hold
++                    // old page text outside the damage region; scanning the
++                    // whole luma frame would copy that stale content back into
++                    // the EBC shadow near the stroke.
++                    Rect scanLimit = padded;
++                    const android::Rect ld = mLuma[lumaIdx].damage;
++                    if (ld.isEmpty()) {
++                        scanLimit = Rect{0, 0, kWidth, kHeight};
++                    } else {
++                        const u32 dl = static_cast<u32>(std::max<int32_t>(0, ld.left));
++                        const u32 dt = static_cast<u32>(std::max<int32_t>(0, ld.top));
++                        const u32 dr = static_cast<u32>(std::min<int32_t>(kWidth, ld.right));
++                        const u32 db = static_cast<u32>(std::min<int32_t>(kHeight, ld.bottom));
++                        if (dr > dl && db > dt) {
++                            const u32 nl = std::min(scanLimit.left, dl);
++                            const u32 nt = std::min(scanLimit.top, dt);
++                            const u32 nrgt = std::max(scanLimit.left + scanLimit.w, dr);
++                            const u32 nbot = std::max(scanLimit.top + scanLimit.h, db);
++                            scanLimit = Rect{nl, nt, nrgt - nl, nbot - nt};
++                        }
++                    }
+                     int nr = findRects(luma, grid, rects, 1,
+-                                       android::Rect(0, 0, static_cast<int32_t>(kWidth),
+-                                                     static_cast<int32_t>(kHeight)));
++                                       android::Rect(static_cast<int32_t>(scanLimit.left),
++                                                     static_cast<int32_t>(scanLimit.top),
++                                                     static_cast<int32_t>(scanLimit.w),
++                                                     static_cast<int32_t>(scanLimit.h)));
+                     resyncRect = padded;
+                     if (nr > 0) {
+                         const u32 nl = std::min(resyncRect.left, rects[0].left);
+@@ -3960,6 +4077,10 @@ void EinkEpdSink::start() {
+ }
+ 
+ bool EinkEpdSink::wantsCapture(const android::Rect& damage) const {
++    // Capture the app's final rendered frame after pen-up even if the EPDC
++    // queue is still draining raw pen updates; otherwise the last stroke tail
++    // never reaches a fresh luma for the pen-exit resync.
++    if (mImpl->penCaptureUrgent()) return true;
+     // Pace on the real EPDC queue instead of a fixed period: capture whenever
+     // the driver has room, with a small gap so a burst of SF frames does not
+     // force back-to-back GPU compositions. Large updates (video, full-screen
+diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
+index acec3ac..7b3c319 100644
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -2546,7 +2546,9 @@ void SurfaceFlinger::onComposerHalHotplugEvent(hal::HWDisplayId hwcDisplayId,
+     // TODO(b/311403559): use enum type instead of int
+     const auto errorCode = static_cast<int32_t>(event);
+     ALOGD("%s: Hotplug error %d for hwcDisplayId %" PRIu64, __func__, errorCode, hwcDisplayId);
+-    mScheduler->dispatchHotplugError(errorCode);
++    if (mScheduler) {
++        mScheduler->dispatchHotplugError(errorCode);
++    }
+ }
+ 
+ void SurfaceFlinger::onComposerHalVsyncPeriodTimingChanged(
+@@ -4206,8 +4208,13 @@ bool SurfaceFlinger::configureLocked() {
+                         processHotplugConnect(displayId, hwcDisplayId, std::move(*info),
+                                               displayString.c_str(), event);
+                 if (!activeModeIdOpt) {
+-                    mScheduler->dispatchHotplugError(
+-                            static_cast<int32_t>(DisplayHotplugEvent::ERROR_UNKNOWN));
++                    if (mScheduler) {
++                        mScheduler->dispatchHotplugError(
++                                static_cast<int32_t>(DisplayHotplugEvent::ERROR_UNKNOWN));
++                    } else {
++                        ALOGW("%s: Dropping hotplug error for %s (scheduler not initialized)",
++                              __func__, displayString.c_str());
++                    }
+                     getHwComposer().disconnectDisplay(displayId);
+                     continue;
+                 }

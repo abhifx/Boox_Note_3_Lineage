@@ -94,6 +94,9 @@ public class EinkAccessibilityService extends AccessibilityService {
     private TextView mWtLabel;
     private SeekBar mBrBar;
     private SeekBar mWtBar;
+    private TextView mPenBtn;
+    private TextView mVolLabel;
+    private SeekBar mVolBar;
     private boolean mUpdatingPanel;
     private String mForegroundPackage;
     private boolean mSystemUiBoost;
@@ -122,6 +125,13 @@ public class EinkAccessibilityService extends AccessibilityService {
     private int mLastPowerReq;
     private int mPendingPowerAck;
     private long mLastDefaultCityTry = -600000L;
+
+    private final BroadcastReceiver mVolumeReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (mPanelOpen) refreshPanelState();
+        }
+    };
 
     private final BroadcastReceiver mScreenReceiver = new BroadcastReceiver() {
         @Override
@@ -438,6 +448,9 @@ public class EinkAccessibilityService extends AccessibilityService {
         f.addAction(Intent.ACTION_SCREEN_ON);
         f.addAction(Intent.ACTION_USER_PRESENT);
         registerReceiver(mScreenReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+        registerReceiver(mVolumeReceiver,
+                new IntentFilter("android.media.VOLUME_CHANGED_ACTION"),
+                Context.RECEIVER_NOT_EXPORTED);
         mReceiverRegistered = true;
         mFrontlightObserver = new ContentObserver(mMain) {
             @Override public void onChange(boolean selfChange) {
@@ -507,6 +520,7 @@ public class EinkAccessibilityService extends AccessibilityService {
         removeSleepOverlay(false);
         if (mReceiverRegistered) {
             unregisterReceiver(mScreenReceiver);
+            try { unregisterReceiver(mVolumeReceiver); } catch (Throwable ignored) {}
             mReceiverRegistered = false;
         }
         if (mPrefs != null) mPrefs.unregisterOnSharedPreferenceChangeListener(mPrefListener);
@@ -1133,6 +1147,29 @@ public class EinkAccessibilityService extends AccessibilityService {
         actions2.addView(preview, rowLp(3));
         content.addView(actions2);
 
+        // Master low-latency raw pen toggle
+        LinearLayout penRow = new LinearLayout(this);
+        penRow.setOrientation(LinearLayout.HORIZONTAL);
+        mPenBtn = actionButton("Low-latency pen: ON", () -> {
+            noteUserActivity();
+            boolean next = !EinkBackend.penEnabled(this);
+            EinkBackend.setPenEnabled(this, next);
+            if (!next || mSystemUiBoost) {
+                EinkBackend.writePenEnabled(false);
+            } else if (mForegroundPackage == null
+                    || mForegroundPackage.equals(getPackageName())) {
+                // Panel opened from E-ink Center before an app is tracked:
+                // enable raw pen immediately; the next foreground event syncs
+                // any per-app override.
+                EinkBackend.writePenEnabled(true);
+            } else {
+                EinkBackend.syncPenForApp(this, mForegroundPackage);
+            }
+            refreshPanelState();
+        });
+        penRow.addView(mPenBtn, rowLp(3));
+        content.addView(penRow);
+
         // Frontlight
         mBrLabel = label("Brightness", 16, INK, true);
         mBrLabel.setPadding(0, dp(8), 0, 0);
@@ -1165,6 +1202,31 @@ public class EinkAccessibilityService extends AccessibilityService {
             }
         });
         content.addView(mWtBar);
+
+        // Media volume
+        AudioManager volumeManager = getSystemService(AudioManager.class);
+        final int volMax = Math.max(1, volumeManager != null
+                ? volumeManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) : 1);
+        mVolLabel = label("Volume", 16, INK, true);
+        mVolLabel.setPadding(0, dp(8), 0, 0);
+        content.addView(mVolLabel);
+        mVolBar = new SeekBar(this);
+        mVolBar.setMax(volMax);
+        mVolBar.setOnSeekBarChangeListener(new SimpleSeek() {
+            @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
+                mVolLabel.setText("Volume  " + value + " / " + volMax);
+                if (fromUser && !mUpdatingPanel) {
+                    noteUserActivity();
+                    AudioManager am = getSystemService(AudioManager.class);
+                    if (am != null) {
+                        try {
+                            am.setStreamVolume(AudioManager.STREAM_MUSIC, value, 0);
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        });
+        content.addView(mVolBar);
 
         // Bottom row
         LinearLayout bottom = new LinearLayout(this);
@@ -1325,6 +1387,21 @@ public class EinkAccessibilityService extends AccessibilityService {
             int wt = EinkBackend.warmth();
             mWtBar.setProgress(wt);
             mWtLabel.setText("Warmth  " + wt + " / " + EinkBackend.CT_MAX);
+        }
+        if (mPenBtn != null) {
+            boolean on = EinkBackend.penEnabled(this);
+            mPenBtn.setText("Low-latency pen: " + (on ? "ON" : "OFF"));
+            stylePill(mPenBtn, on);
+        }
+        if (mVolBar != null) {
+            AudioManager am = getSystemService(AudioManager.class);
+            int vmax = Math.max(1, am != null
+                    ? am.getStreamMaxVolume(AudioManager.STREAM_MUSIC) : 1);
+            int vol = am != null ? am.getStreamVolume(AudioManager.STREAM_MUSIC) : 0;
+            vol = Math.max(0, Math.min(vmax, vol));
+            mVolBar.setMax(vmax);
+            mVolBar.setProgress(vol);
+            mVolLabel.setText("Volume  " + vol + " / " + vmax);
         }
         mUpdatingPanel = false;
     }

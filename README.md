@@ -1,6 +1,6 @@
 # Onyx Boox Note 3 — LineageOS 23.2 (Android 16) E-Ink GSI Overlay
 
-Complete device overlay, patches, manifests, build scripts, and `InkCenter v3.11` source for running **LineageOS 23.2 (`BP4A.251205.006`, Android 16 / SDK 36)** on the **Onyx Boox Note 3** (SD636, `1872×1404` `/dev/ebc`, Android 10 vendor / VNDK 29, Linux `4.4.194`).
+Complete device overlay, patches, manifests, build scripts, and `InkCenter v3.13` source for running **LineageOS 23.2 (`BP4A.251205.006`, Android 16 / SDK 36)** on the **Onyx Boox Note 3** (SD636, `1872×1404` `/dev/ebc`, Android 10 vendor / VNDK 29, Linux `4.4.194`).
 
 > **Note on "whole source code":** Like other LineageOS device repos, this repository contains every Note 3 file, patch, app source, manifest, and script needed to reproduce the build cleanly on top of upstream LineageOS 23.2 + TrebleDroid (rather than mirroring the ~100 GB AOSP tree).
 
@@ -12,12 +12,19 @@ Complete device overlay, patches, manifests, build scripts, and `InkCenter v3.11
   - Clean `GC16` full-screen refresh (`40–60 ms` idle)
   - Zero random Recents/Home/QS flashing (`motion_settle_ms=0`)
 - **Separate low-latency Wacom pen fast-ink path** (independent of refresh speed mode):
-  - `scheme=3` (`SCRIBBLE`) + `w=1` (`DU`) + `0x60000`, `first=0–1 ms` on 45/47 tested strokes
-  - `scheme_hold_ms=1500` + `hold_wave=1` (eliminates `334–801 ms` kernel stalls between strokes)
-  - Cumulative `mPenBg` buffer, stale-coordinate `curFresh` guard, `!mPenBusy` resync guard
-  - Respects `InkCenter`'s per-app fast-ink toggle (defaults ON for Saber, OFF elsewhere)
-- **`InkCenter v3.11` (`org.onyx.einkcenter.note3`)** — full Java/XML source included:
-  - Per-app refresh mode & fast-ink toggle
+  - `scheme=3` (`SCRIBBLE`) + `w=1` (`DU`) + `0x60000`, `first=0–1 ms` on tested strokes
+  - `scheme_hold_ms=1500` + `hold_wave=1` (eliminates kernel stalls between strokes)
+  - Final pen-up coordinates/tail flushed before stroke end; pen resync strictly uses a
+    post-pen-up app frame (bounded `fresh_luma_ms=450`) with urgent final-frame capture
+  - One resync per stroke, stale pre-pen-up luma discarded, older queued lumas dropped at
+    pen resync so tails cannot be reverted; dropped frames force a full-frame resync
+  - Cumulative `mPenBg`/`mPenCleanBg` shadows, clean-shadow fallback for static screens,
+    and a2 fast full-frame baseline to avoid blocking raw pen on mode changes
+  - `InkCenter` master **Low-latency pen: ON/OFF** toggle in the floating panel plus
+    per-app fast-ink toggles (ON by default for every app, explicit off respected)
+- **`InkCenter v3.13` (`org.onyx.einkcenter.note3`, versionCode 25)** — full Java/XML source included:
+  - Per-app refresh mode & per-app fast-ink toggle (default ON for all apps)
+  - Floating E-ink Center panel: master **Low-latency pen ON/OFF** toggle and media **Volume** slider
   - Per-refresh-mode `page_refresh` settings
   - Quick Settings tiles (`E-ink Center` with live mode subtitle, `Clean screen`, `Rotate`)
   - System UI / QS / Shade / Recents fast-mode boost (`A2`)
@@ -27,8 +34,8 @@ Complete device overlay, patches, manifests, build scripts, and `InkCenter v3.11
 - **Hardware & daily UX:** Wi-Fi (5 GHz), Bluetooth, audio, USB MTP/ADB, WebView (`133.x`), `wacom-remap`, `touch-remap`, `power-remap`, rotation, split-screen, transient taskbar.
 
 ## Repository Layout
-- `device/phh/treble/note3/` — product makefile (`note3.mk`), props (`note3.prop`), init (`onyx-shims.rc`), helper scripts, remapper binaries, `eink_waveform.wbf`, fonts, `EinkUiShade`/`EinkUiAllowlist`, and full `app/InkCenter/` v3.11 source + prebuilt APK
-- `patches/frameworks_native/` — `0001`–`0004` (`EinkEpdSink`, cached client target, boot `/dev/ebc` retry, pen fast-ink & Bayer dither fixes)
+- `device/phh/treble/note3/` — product makefile (`note3.mk`), props (`note3.prop`), init (`onyx-shims.rc`), helper scripts, remapper binaries, `eink_waveform.wbf`, fonts, `EinkUiShade`/`EinkUiAllowlist`, and full `app/InkCenter/` v3.13 source + prebuilt APK
+- `patches/frameworks_native/` — `0001`–`0005` (`EinkEpdSink`, cached client target, boot `/dev/ebc` retry, pen fast-ink/Bayer dither fixes, latest pen robustness + 14×14 dithering refresh)
 - `patches/frameworks_base/` — SystemUI E-ink brightness slider & QS fragment adjustments
 - `patches/device_phh_treble/` — `board-base.mk` (`/onyxconfig`) and `lineage_arm64_bvN4.mk` hook
 - `manifests/` — `.repo/local_manifests/` files (`manifest.xml`, `note3-slim.xml`)
@@ -51,6 +58,10 @@ Complete device overlay, patches, manifests, build scripts, and `InkCenter v3.11
    ```
 
 ## Installing Release `1.0.0` Assets
+
+> Release `1.0.0` assets are the initial release snapshot (InkCenter v3.11).
+> `main` contains the newer pen-path fixes, dithering updates, and InkCenter v3.13.
+
 Release `1.0.0` contains:
 - `lineage-23.2-note3-a16-v1.0.0-system.img.zst` (`1.09 GiB` → `2.5 GiB` raw ext4) — single all-in-one **vanilla** flashable `system` image with latest `surfaceflinger`, `SystemUI.apk`, `InkCenter v3.11`, `NotoSans-VF` fonts, remappers, scripts, `onyx-shims.rc`, `eink_waveform.wbf`, and clean `build.prop` (no GApps included; `ebc-bridge` removed; `surfaceflinger` properly labeled `surfaceflinger_exec`)
 - `vendor-patch-note3-v1.0.0.img.zst` (`172 MiB` → `800 MiB` raw ext4) — companion patched Note 3 `vendor` image
@@ -79,6 +90,7 @@ Or hot-apply just the allied overlay onto an already-running Note 3 GSI (via `su
 - `debug.sf.eink_sink.ebc_dither=0` (uses CPU `14×14` Bayer dithering)
 - `debug.sf.eink_sink.motion_settle_ms=0` (avoids unsolicited full-screen flashes)
 - `debug.sf.eink_pen.scheme=3`, `wave=1`, `resync_wave=1`, `scheme_hold_ms=1500`, `hold_wave=1`
+- `debug.sf.eink_pen.fresh_luma_ms=450`, `capture_grace_ms=650`, `partial_resync=true`
 
 ## Known Issues / Notes
 - **SELinux is `Permissive`** (`androidboot.selinux=permissive` in stock kernel cmdline; `surfaceflinger`, `InkCenter`, and vendor HAL binder calls rely on permissive mode).

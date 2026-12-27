@@ -49,6 +49,7 @@ final class EinkBackend {
 
     static final String PREFS = "eink_note3";
     static final String KEY_BUBBLE = "bubble_enabled";
+    static final String KEY_PEN_ENABLED = "pen_enabled";
     static final String KEY_BUBBLE_X = "bubble_x";
     static final String KEY_BUBBLE_Y = "bubble_y";
     static final String KEY_SLEEP = "sleep_enabled";
@@ -144,14 +145,23 @@ final class EinkBackend {
         ed.apply();
     }
 
-    /** Per-app raw 1-bit fast-ink pen preview (defaults ON only for Saber; OFF for others). */
+    /** Master low-latency raw pen switch (floating panel toggle). */
+    static boolean penEnabled(Context c) {
+        return prefs(c).getBoolean(KEY_PEN_ENABLED, true);
+    }
+
+    static void setPenEnabled(Context c, boolean enabled) {
+        prefs(c).edit().putBoolean(KEY_PEN_ENABLED, enabled).apply();
+    }
+
+    /** Per-app raw 1-bit fast-ink pen preview (defaults ON for every app; can be turned off per app). */
     static boolean appPenEnabled(Context c, String pkg) {
         if (pkg == null || pkg.isEmpty()) return false;
         SharedPreferences p = prefs(c);
         if (p.contains(APP_PEN_PREFIX + pkg)) {
-            return p.getBoolean(APP_PEN_PREFIX + pkg, false);
+            return p.getBoolean(APP_PEN_PREFIX + pkg, true);
         }
-        return "com.adilhanney.saber".equals(pkg);
+        return true;
     }
 
     static void setAppPenEnabled(Context c, String pkg, boolean enabled) {
@@ -164,19 +174,16 @@ final class EinkBackend {
     }
 
     static void syncPenForApp(Context c, String pkg) {
-        writePenEnabled(appPenEnabled(c, pkg));
+        writePenEnabled(penEnabled(c) && appPenEnabled(c, pkg));
     }
 
-    static int penEnabledAppCount(Context c) {
+    static int penDisabledAppCount(Context c) {
         int count = 0;
-        boolean sawSaber = false;
         for (Map.Entry<String, ?> e : prefs(c).getAll().entrySet()) {
             String key = e.getKey();
             if (key == null || !key.startsWith(APP_PEN_PREFIX)) continue;
-            if (key.equals(APP_PEN_PREFIX + "com.adilhanney.saber")) sawSaber = true;
-            if (Boolean.TRUE.equals(e.getValue())) count++;
+            if (Boolean.FALSE.equals(e.getValue())) count++;
         }
-        if (!sawSaber) count++;
         return count;
     }
 

@@ -458,8 +458,9 @@ public class MainActivity extends Activity {
         mModeHint.setText(EinkBackend.modeHint(cur));
         Map<String, String> profiles = EinkBackend.appModes(this);
         mAppProfilesBtn.setText("Per-app refresh modes: " + profiles.size() + " set");
+        int penOff = EinkBackend.penDisabledAppCount(this);
         mFastInkBtn.setText("Per-app fast-ink (0 ms pen): "
-                + EinkBackend.penEnabledAppCount(this) + " on");
+                + (penOff == 0 ? "all apps on" : penOff + " off"));
         String suiMode = EinkBackend.systemUiMode(this);
         mSystemUiModeBtn.setText("System UI / QS / Recents: "
                 + (suiMode == null ? "Same as app" : EinkBackend.modeLabel(suiMode)));

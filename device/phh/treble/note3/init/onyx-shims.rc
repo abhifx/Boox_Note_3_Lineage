@@ -20,10 +20,13 @@ on init
     setprop debug.sf.eink_sink.motion_settle_min_area 32768
     # Dedicated low-latency pen path, independent of the app speed mode:
     # raw overlay + pen-exit resync use SCRIBBLE scheme (3) + DU wave (1) +
-    # handwrite flags at 16 ms (~60 Hz) pacing. Respects InkCenter's per-app
-    # fast-ink toggle (0 = off, 1 = on) in /data/misc/note3-eink/pen. Holds
-    # scheme=3 with DU wave (hold_wave=1) for scheme_hold_ms after pen-up so
-    # delayed app frames do not stall the kernel for 300-800 ms between strokes.
+    # handwrite flags at 16 ms (~60 Hz) pacing. Fast-ink defaults ON for every
+    # app (InkCenter can turn it off per app). Holds scheme=3 with DU wave
+    # (hold_wave=1) for scheme_hold_ms after pen-up so delayed app frames do
+    # not stall the kernel for 300-800 ms between strokes. After pen-up, wait
+    # up to fresh_luma_ms for the app's final rendered frame (captured
+    # urgently for capture_grace_ms) so stale mid-stroke luma cannot erase
+    # the stroke tail before resync.
     setprop debug.sf.eink_pen.scheme 3
     setprop debug.sf.eink_pen.wave 1
     setprop debug.sf.eink_pen.resync_wave 1
@@ -31,6 +34,8 @@ on init
     setprop debug.sf.eink_pen.hold_wave 1
     setprop debug.sf.eink_pen.min_interval_ms 16
     setprop debug.sf.eink_pen.resume_ms 200
+    setprop debug.sf.eink_pen.fresh_luma_ms 450
+    setprop debug.sf.eink_pen.capture_grace_ms 650
     setprop debug.sf.eink_pen.partial_resync true
     setprop debug.sf.eink_pen.wait_app_frame false
     # Let SF's E-ink sink open /dev/ebc before bootanimation starts. Without

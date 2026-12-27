@@ -2,12 +2,12 @@
 # SurfaceFlinger starts before boot_completed and the touch/wacom remappers
 # create their uinput nodes shortly after it. Keep the input event nodes
 # readable by SF so its pen thread and wake loop can open wacom_pen_rot.
-# Default fast-ink to OFF (0 0x60000 0); InkCenter toggles it per-app
-# (e.g., ON for Saber) independently of the refresh speed mode.
+# Fast-ink is ON for every app by default (1 0x60000 0) and independent of
+# the refresh speed mode; InkCenter can turn it off per app.
 if [ ! -e /data/misc/note3-eink/pen ]; then
     mkdir -p /data/misc/note3-eink
     chmod 0777 /data/misc/note3-eink
-    echo "0 0x60000 0" > /data/misc/note3-eink/pen
+    echo "1 0x60000 0" > /data/misc/note3-eink/pen
     chmod 0666 /data/misc/note3-eink/pen
 fi
 # Onyx Note 3 CPU cluster tuning: keep all four big Kryo 260 Gold cores
