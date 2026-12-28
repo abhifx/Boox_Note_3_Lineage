@@ -237,10 +237,26 @@ index 7d6760c..364bf69 100644
  
      // Same as mContext, but for protected content (eg. DRM)
 diff --git a/services/surfaceflinger/CompositionEngine/src/EinkEpdSink.cpp b/services/surfaceflinger/CompositionEngine/src/EinkEpdSink.cpp
-index 5a2bf81..75dca2a 100644
+index 5a2bf81..cf88745 100644
 --- a/services/surfaceflinger/CompositionEngine/src/EinkEpdSink.cpp
 +++ b/services/surfaceflinger/CompositionEngine/src/EinkEpdSink.cpp
-@@ -1106,6 +1106,20 @@ struct EinkEpdSink::Impl {
+@@ -1058,6 +1058,15 @@ struct EinkEpdSink::Impl {
+     std::atomic<long> mPenGapMaxMs{0};
+     std::atomic<u64> mPenUpdateCount{0};
+ 
++    // Kernel onyx_epdc_fb keeps two separate 8-bit grayscale buffers:
++    // buf_gray_fb_dma[N] ("UPD", written by non-handwrite 0x20000 updates)
++    // and [epdc+0x120] ("EPD", written and read by kFlagHandwrite 0x60000
++    // updates). Normal updates never touch [epdc+0x120], so the first
++    // 0x60000 pen stroke after switching apps/screens pulls stale pixels
++    // from the previous app until a large 0x60000 resync overwrites it.
++    bool mHwBufDirty = true;                      // guarded by mMutex
++    Rect mHwBufDirtyRect{0, 0, kWidth, kHeight};  // guarded by mMutex
++
+     // Ioctl thread-owned state
+     int mEbcFd = -1;
+     u8* mEbc = nullptr;
+@@ -1106,6 +1115,20 @@ struct EinkEpdSink::Impl {
          return false;
      }
  
@@ -261,7 +277,49 @@ index 5a2bf81..75dca2a 100644
      bool penLogEnabled() const {
          return base::GetBoolProperty("debug.sf.eink_pen.log", false) || logEnabled();
      }
-@@ -2212,7 +2226,8 @@ struct EinkEpdSink::Impl {
+@@ -1266,7 +1289,8 @@ struct EinkEpdSink::Impl {
+     void submit(const sp<GraphicBuffer>& buffer, base::unique_fd fence,
+                 const android::Rect& damage) {
+         ensureStarted();
+-        mLastSubmitMs.store(nowMs());
++        const long submitNow = nowMs();
++        mLastSubmitMs.store(submitNow, std::memory_order_relaxed);
+         {
+             std::lock_guard<std::mutex> lock(mMutex);
+             if (mStop) return;
+@@ -1275,8 +1299,12 @@ struct EinkEpdSink::Impl {
+             // queueBuffer.
+             mPendingBuffer = buffer;
+             mPendingFence = std::move(fence);
+-            mPendingSubmitMs = mLastSubmitMs.load(std::memory_order_relaxed);
+-            mPendingDamage = damage;
++            mPendingSubmitMs = submitNow;
++            if (mHavePendingCapture) {
++                unionRect(&mPendingDamage, damage);
++            } else {
++                mPendingDamage = damage;
++            }
+             mHavePendingCapture = true;
+         }
+         mCv.notify_all();
+@@ -1323,6 +1351,8 @@ struct EinkEpdSink::Impl {
+             }
+             std::lock_guard<std::mutex> lock(mDamageMutex);
+             mSfDamageRect = android::Rect{};
++        } else {
++            mForceFullFrame.store(true, std::memory_order_release);
+         }
+         mDamageCv.notify_all();
+         mCv.notify_all();
+@@ -1569,6 +1599,7 @@ struct EinkEpdSink::Impl {
+         u.temperature = kTempDefault;
+         u.flags = kFlagDither;
+         const long ret = ioctl(mEbcFd, 0x700c, &u);
++        markHwBufDirty(Rect{0, 0, kWidth, kHeight});
+         ALOGI("timeout sleep: drew %s (%u/%zu) rot=%d time=%s bat=%d%% ret=%ld",
+               files[idx].c_str(), idx + 1, files.size(), rot, timeStr, bat, ret);
+         const long t0 = nowMs();
+@@ -2212,7 +2243,8 @@ struct EinkEpdSink::Impl {
          int fd = -1;
          int curX = 0, curY = 0, curP = 0;
          bool down = false, active = false;
@@ -271,7 +329,7 @@ index 5a2bf81..75dca2a 100644
          int prevX = 0, prevY = 0;
          int cfgFlip = 0;
          u32 cfgFlags = kFlagHandwrite | kFlagDither;
-@@ -2294,8 +2309,8 @@ struct EinkEpdSink::Impl {
+@@ -2294,8 +2326,8 @@ struct EinkEpdSink::Impl {
                  const u16 code = evs[i].code;
                  const int val = evs[i].value;
                  if (type == EV_ABS) {
@@ -282,7 +340,7 @@ index 5a2bf81..75dca2a 100644
                      else if (code == ABS_PRESSURE) curP = val;
                  } else if (type == EV_KEY && code == BTN_TOOL_RUBBER) {
                      rubber = val != 0;
-@@ -2304,21 +2319,28 @@ struct EinkEpdSink::Impl {
+@@ -2304,21 +2336,28 @@ struct EinkEpdSink::Impl {
                      if (nd && !down) {
                          loadPenCfg(&cfgEnabled, &cfgFlags, &cfgFlip);
                          active = cfgEnabled;
@@ -316,7 +374,7 @@ index 5a2bf81..75dca2a 100644
                      u32 px = 0, py = 0;
                      if (portrait) {
                          penMapPortrait(static_cast<u32>(curX), static_cast<u32>(curY), cfgFlip, &px,
-@@ -2355,6 +2377,11 @@ struct EinkEpdSink::Impl {
+@@ -2355,6 +2394,11 @@ struct EinkEpdSink::Impl {
                          prevX = ix;
                          prevY = iy;
                      }
@@ -328,7 +386,7 @@ index 5a2bf81..75dca2a 100644
                  }
              }
          }
-@@ -2518,6 +2545,19 @@ struct EinkEpdSink::Impl {
+@@ -2518,6 +2562,19 @@ struct EinkEpdSink::Impl {
  
      bool logEnabled() const { return base::GetBoolProperty("debug.sf.eink_sink.log", false); }
  
@@ -348,7 +406,7 @@ index 5a2bf81..75dca2a 100644
      void producerLoop() {
          pinToBigCluster("EinkEpdProd", 0);
          initTables();
-@@ -2552,6 +2592,27 @@ struct EinkEpdSink::Impl {
+@@ -2552,6 +2609,27 @@ struct EinkEpdSink::Impl {
          int lastLumaIdx = -1;
          u64 lastLumaSeq = 0;
          u64 resyncBuiltSeq = 0;
@@ -376,7 +434,7 @@ index 5a2bf81..75dca2a 100644
          long pageQuietSince = 0;
          long pageBurstStartMs = 0;
          int pageBurstFrames = 0;
-@@ -2671,6 +2732,19 @@ struct EinkEpdSink::Impl {
+@@ -2671,6 +2749,19 @@ struct EinkEpdSink::Impl {
              }
  
              const long now = nowMs();
@@ -396,7 +454,7 @@ index 5a2bf81..75dca2a 100644
              {
                  const u64 cd = mControlDone.load(std::memory_order_acquire);
                  if (cd != controlDoneSeen) {
-@@ -2725,6 +2799,33 @@ struct EinkEpdSink::Impl {
+@@ -2725,6 +2816,33 @@ struct EinkEpdSink::Impl {
                      continue;
                  }
              }
@@ -430,18 +488,21 @@ index 5a2bf81..75dca2a 100644
              const bool pageRefreshOn = pageLimit > 0 && mode != kModeQuality;
              if (!pageRefreshOn) {
                  pagePending = false;
-@@ -2892,17 +2993,41 @@ struct EinkEpdSink::Impl {
+@@ -2892,17 +3010,43 @@ struct EinkEpdSink::Impl {
              // over the raw-ink ghost rect and submit one partial DU resync.
              // The one-resync-per-stroke guard in the predicate still applies.
              if (penResync && penSeq != resyncBuiltSeq && !controlPending) {
-+                const long penUpAt = mPenUpMs.load(std::memory_order_relaxed);
 +                const long freshMs = std::max<long>(
 +                        0, base::GetIntProperty("debug.sf.eink_pen.fresh_luma_ms", 450));
                  bool queueClean = false;
                  {
                      std::lock_guard<std::mutex> lock(mMutex);
-                     if (!mPendingJobValid) {
+-                    if (!mPendingJobValid) {
 -                        bool haveReady = false;
++                    const u64 curPenSeq = mPenStrokeSeq.load(std::memory_order_acquire);
++                    const long penUpAt = mPenUpMs.load(std::memory_order_acquire);
++                    if (!mPendingJobValid && curPenSeq == penSeq &&
++                        !mPenBusy.load(std::memory_order_acquire)) {
 +                        bool haveFresh = false;
 +                        bool anyReady = false;
                          bool captureBusy = false;
@@ -475,7 +536,18 @@ index 5a2bf81..75dca2a 100644
                      }
                  }
                  if (queueClean) {
-@@ -3092,14 +3217,26 @@ struct EinkEpdSink::Impl {
+@@ -2947,7 +3091,9 @@ struct EinkEpdSink::Impl {
+                         bool fullNeeded = false;
+                         {
+                             std::lock_guard<std::mutex> lock(mMutex);
+-                            if (!mPendingJobValid && penSeq != resyncBuiltSeq) {
++                            if (!mPendingJobValid && penSeq != resyncBuiltSeq &&
++                                mPenStrokeSeq.load(std::memory_order_acquire) == penSeq &&
++                                !mPenBusy.load(std::memory_order_acquire)) {
+                                 fullNeeded = mPenFullResyncNeeded.exchange(
+                                         false, std::memory_order_acq_rel);
+                                 mPendingJob = cj;
+@@ -3092,14 +3238,27 @@ struct EinkEpdSink::Impl {
              bool carry = false;
              {
                  std::unique_lock<std::mutex> lock(mMutex);
@@ -488,7 +560,8 @@ index 5a2bf81..75dca2a 100644
 -                            (best < 0 || mLuma[i].seq > mLuma[best].seq)) {
 -                            best = i;
 +                        if (mLuma[i].state != LumaState::Ready) continue;
-+                        if (penUpSnapshot > 0 && mLuma[i].submitMs <= penUpSnapshot) {
++                        if (penResync && penUpSnapshot > 0 &&
++                            mLuma[i].submitMs <= penUpSnapshot) {
 +                            // Never apply a luma captured at/before pen-up after
 +                            // the stroke; it may hold old text or a partial stroke.
 +                            mLuma[i].state = LumaState::Free;
@@ -505,7 +578,7 @@ index 5a2bf81..75dca2a 100644
                      return best;
                  };
                  auto findFreeStage = [&]() -> int {
-@@ -3133,22 +3270,36 @@ struct EinkEpdSink::Impl {
+@@ -3133,22 +3292,36 @@ struct EinkEpdSink::Impl {
                      }
                      const int ready = findReadyLuma();
                      if (ready < 0) return false;
@@ -555,7 +628,7 @@ index 5a2bf81..75dca2a 100644
                  mCv.wait_for(lock, std::chrono::milliseconds(waitMs), pred);
                  if (mStop) break;
                  if (!pred()) continue;
-@@ -3229,6 +3380,24 @@ struct EinkEpdSink::Impl {
+@@ -3229,6 +3402,24 @@ struct EinkEpdSink::Impl {
                  // diffs so lifting the pen does not stall the EPDC with a full
                  // 1872x1404 update. Fall back to a full frame when ghost state
                  // is missing, oversized, or hashes are invalid.
@@ -580,7 +653,7 @@ index 5a2bf81..75dca2a 100644
                  Rect ghostSnap{};
                  {
                      std::lock_guard<std::mutex> lock(mMutex);
-@@ -3257,9 +3426,33 @@ struct EinkEpdSink::Impl {
+@@ -3257,9 +3448,33 @@ struct EinkEpdSink::Impl {
                          padded.w > 0 && padded.h > 0 && ghostArea <= (kLumaBytes / 2);
                  Rect resyncRect{0, 0, kWidth, kHeight};
                  if (usePartial) {
@@ -616,7 +689,7 @@ index 5a2bf81..75dca2a 100644
                      resyncRect = padded;
                      if (nr > 0) {
                          const u32 nl = std::min(resyncRect.left, rects[0].left);
-@@ -3277,6 +3470,8 @@ struct EinkEpdSink::Impl {
+@@ -3277,6 +3492,8 @@ struct EinkEpdSink::Impl {
                          resyncRect = Rect{0, 0, kWidth, kHeight};
                      }
                  }
@@ -625,7 +698,138 @@ index 5a2bf81..75dca2a 100644
                  if (usePartial) {
                      convertRect(luma, stage, resyncRect, useDither);
                      job.copyFull = false;
-@@ -3779,6 +3974,25 @@ struct EinkEpdSink::Impl {
+@@ -3545,6 +3762,38 @@ struct EinkEpdSink::Impl {
+         }
+     }
+ 
++    void markHwBufDirty(const Rect& r) {
++        if (r.w == 0 || r.h == 0) return;
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (!mHwBufDirty || mHwBufDirtyRect.w == 0 || mHwBufDirtyRect.h == 0) {
++            mHwBufDirty = true;
++            mHwBufDirtyRect = r;
++            return;
++        }
++        const u32 nl = std::min(mHwBufDirtyRect.left, r.left);
++        const u32 nt = std::min(mHwBufDirtyRect.top, r.top);
++        const u32 nr = std::max(mHwBufDirtyRect.left + mHwBufDirtyRect.w, r.left + r.w);
++        const u32 nb = std::max(mHwBufDirtyRect.top + mHwBufDirtyRect.h, r.top + r.h);
++        mHwBufDirtyRect = Rect{nl, nt, nr - nl, nb - nt};
++    }
++
++    bool setScheme(u32 scheme, u32* appliedScheme, bool log, const char* label) {
++        mIoctlBusy.store(true, std::memory_order_release);
++        if (!mDisplayOn.load(std::memory_order_acquire)) {
++            mIoctlBusy.store(false, std::memory_order_release);
++            return false;
++        }
++        u32 s = scheme;
++        const int r = ioctl(mEbcFd, 0x7006, &s);
++        mIoctlBusy.store(false, std::memory_order_release);
++        if (log) ALOGI("0x7006 %s=%u ret=%d", label, s, r);
++        if (r == 0) {
++            *appliedScheme = scheme;
++            return true;
++        }
++        return false;
++    }
++
+     long submitUpdate(const Rect& r, u32 wave, u32 umode, u32 flags, u32 temp, long capMs,
+                       long fenceMs, long lumaMs, long prodMs, long qwMs, long latMs,
+                       long cpyMs, bool log) {
+@@ -3570,6 +3819,15 @@ struct EinkEpdSink::Impl {
+         const long t0 = nowMs();
+         const long ret = ioctl(mEbcFd, 0x700c, &u);
+         const long dt = nowMs() - t0;
++        if (ret == 0) {
++            if ((flags & kFlagHandwrite) == 0) {
++                markHwBufDirty(r);
++            } else if (r.left == 0 && r.top == 0 && r.w == kWidth && r.h == kHeight) {
++                std::lock_guard<std::mutex> lock(mMutex);
++                mHwBufDirty = false;
++                mHwBufDirtyRect = Rect{};
++            }
++        }
+         if (log) {
+             u32 qsub = 0, qdone = 0;
+             const bool qok = readQ(&qsub, &qdone);
+@@ -3666,6 +3924,55 @@ struct EinkEpdSink::Impl {
+                                                 static_cast<int>(kPenMinIntervalMs)));
+                 const long wait = lastPenUpdateMs + minIv - nowMs();
+                 if (wait > 0) sleepMs(wait);
++                const u32 penScheme = static_cast<u32>(std::max(
++                        1, base::GetIntProperty("debug.sf.eink_pen.scheme", 3)));
++                bool needHwSync = false;
++                Rect hwSyncRect{};
++                if (base::GetBoolProperty("debug.sf.eink_pen.sync_hw_buf", true)) {
++                    std::lock_guard<std::mutex> lock(mMutex);
++                    if (mHwBufDirty) {
++                        hwSyncRect = mHwBufDirtyRect;
++                        if (hwSyncRect.w == 0 || hwSyncRect.h == 0) {
++                            hwSyncRect = Rect{0, 0, kWidth, kHeight};
++                        }
++                        alignRect(&hwSyncRect);
++                        mHwBufDirty = false;
++                        mHwBufDirtyRect = Rect{};
++                        needHwSync = true;
++                    }
++                }
++                if (needHwSync) {
++                    if (penScheme != appliedScheme) {
++                        if (!setScheme(penScheme, &appliedScheme, penLogEnabled(),
++                                       "pen scheme") &&
++                            !mDisplayOn.load(std::memory_order_acquire)) {
++                            markHwBufDirty(hwSyncRect);
++                            continue;
++                        }
++                    }
++                    // Sync the kernel's separate handwrite gray buffer
++                    // ([epdc+0x120]) from clean mEbc BEFORE copying raw pen
++                    // ink into mEbc, so tiny 0x60000 penRect updates never
++                    // reveal stale pixels from previous 0x20000 screens.
++                    const u32 syncFlags = kFlagHandwrite | kFlagDither;
++                    const u32 syncWave = static_cast<u32>(std::max(
++                            1, base::GetIntProperty("debug.sf.eink_pen.sync_hw_wave",
++                                                    static_cast<int>(kWaveDu))));
++                    const long sdt = submitUpdate(hwSyncRect, syncWave, kUpdatePartial,
++                                                  syncFlags, kTempDefault, 0, 0, 0, 0, 0,
++                                                  0, 0, penLogEnabled());
++                    if (sdt < 0) {
++                        markHwBufDirty(hwSyncRect);
++                        continue;
++                    }
++                    if (penLogEnabled()) {
++                        ALOGI("pen hwbuf sync [%u,%u %ux%u] w=%u f=0x%05x dt=%ldms",
++                              hwSyncRect.left, hwSyncRect.top, hwSyncRect.w, hwSyncRect.h,
++                              syncWave, syncFlags, sdt);
++                    }
++                    lastPenUpdateMs = nowMs();
++                    lastUpdateMs = lastPenUpdateMs;
++                }
+                 u32 penFlags = kFlagDither;
+                 bool haveRect = false;
+                 {
+@@ -3696,15 +4003,12 @@ struct EinkEpdSink::Impl {
+                     mPenUpdateCount.fetch_add(1, std::memory_order_relaxed);
+                     // Stock pen uses scheme 3 (SCRIBBLE) + wave 1 (DU) +
+                     // flags 0x60000 for ~0-3 ms ioctl latency.
+-                    const u32 penScheme = static_cast<u32>(std::max(
+-                            1, base::GetIntProperty("debug.sf.eink_pen.scheme", 3)));
+                     if (penScheme != appliedScheme) {
+-                        u32 s = penScheme;
+-                        const int r = ioctl(mEbcFd, 0x7006, &s);
+-                        if (penLogEnabled()) {
+-                            ALOGI("0x7006 pen scheme=%u ret=%d", s, r);
++                        if (!setScheme(penScheme, &appliedScheme, penLogEnabled(),
++                                       "pen scheme") &&
++                            !mDisplayOn.load(std::memory_order_acquire)) {
++                            continue;
+                         }
+-                        if (r == 0) appliedScheme = penScheme;
+                     }
+                     // Scheme 3/SCRIBBLE only accepts updates carrying the
+                     // handwrite bit; never let a stale pen file without 0x40000
+@@ -3779,14 +4083,44 @@ struct EinkEpdSink::Impl {
                      int dummyFlip = 0;
                      loadPenCfg(&penOn, &dummyFlags, &dummyFlip);
                      if (!penOn) holdPenScheme = false;
@@ -651,7 +855,39 @@ index 5a2bf81..75dca2a 100644
                  }
                  const u32 targetScheme =
                          (isPenResyncJob || holdPenScheme) ? penScheme : job.scheme;
-@@ -3854,6 +4068,9 @@ struct EinkEpdSink::Impl {
+                 if (targetScheme != appliedScheme) {
+-                    u32 s = targetScheme;
+-                    const int r = ioctl(mEbcFd, 0x7006, &s);
+-                    if (logEnabled()) ALOGI("0x7006 scheme=%u ret=%d", s, r);
+-                    if (r == 0) appliedScheme = targetScheme;
++                    if (!setScheme(targetScheme, &appliedScheme, logEnabled(), "scheme") &&
++                        !mDisplayOn.load(std::memory_order_acquire)) {
++                        if (stageIdx >= 0) {
++                            std::lock_guard<std::mutex> lock(mMutex);
++                            mStage[stageIdx].state = StageState::Free;
++                        }
++                        if (job.kind == kJOBControl) {
++                            mControlRan.store(false, std::memory_order_release);
++                            mControlDone.fetch_add(1, std::memory_order_release);
++                        } else if (job.kind == kJOBFrame) {
++                            mForceFullFrame.store(true, std::memory_order_relaxed);
++                        }
++                        mCv.notify_all();
++                        continue;
++                    }
+                 }
+             }
+ 
+@@ -3836,7 +4170,7 @@ struct EinkEpdSink::Impl {
+                 }
+                 mCv.notify_all();
+             }
+-            if (dropForPen || penHoldUi()) continue;
++            if (dropForPen) continue;
+ 
+             if (!mDisplayOn.load(std::memory_order_relaxed)) {
+                 if (job.kind == kJOBControl) {
+@@ -3854,6 +4188,9 @@ struct EinkEpdSink::Impl {
                  if (wait > 0) sleepMs(wait);
              }
              if (job.kind == kJOBControl) {
@@ -661,7 +897,7 @@ index 5a2bf81..75dca2a 100644
                  if (log) ALOGI("cleanup submit");
                  const u32 ctrlFlags = appliedScheme == 3u ? (job.flags[0] | kFlagHandwrite)
                                                            : job.flags[0];
-@@ -3903,6 +4120,12 @@ struct EinkEpdSink::Impl {
+@@ -3903,6 +4240,12 @@ struct EinkEpdSink::Impl {
                              i == 0 ? job.lumaMs : 0, i == 0 ? job.prodMs : 0,
                              i == 0 ? t0 - job.prodDoneMs : 0, lat, i == 0 ? cpyMs : 0, log);
                      if (dt < 0) break;
@@ -674,7 +910,7 @@ index 5a2bf81..75dca2a 100644
                      if (i == 0 && job.penResync) {
                          std::lock_guard<std::mutex> lock(mMutex);
                          if (job.penSeq > mPenResyncDoneSeq.load(std::memory_order_relaxed)) {
-@@ -3960,6 +4183,10 @@ void EinkEpdSink::start() {
+@@ -3960,6 +4303,10 @@ void EinkEpdSink::start() {
  }
  
  bool EinkEpdSink::wantsCapture(const android::Rect& damage) const {

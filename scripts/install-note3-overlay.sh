@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Hot-install the Note 3 v1.0.0 allied overlay archive onto a rooted device.
-# Usage: ./install-note3-overlay.sh note3-a16-v1.0.0-allied.tar.gz [ADB_SERIAL]
+# Hot-install the Note 3 allied overlay archive onto a rooted device.
+# Usage: ./install-note3-overlay.sh note3-a16-v1.1.0-allied.tar.gz [ADB_SERIAL]
 set -euo pipefail
 
 TARBALL="${1:?Usage: $0 <allied.tar.gz> [ADB_SERIAL]}"
